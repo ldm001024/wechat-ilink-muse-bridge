@@ -1,7 +1,7 @@
 # wechat-ilink-muse-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/ldm001024/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ldm001024/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
+[![Upstream release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
@@ -34,16 +34,19 @@ Tencent 公式の iLink / ClawBot プロトコル（`ilinkai.weixin.qq.com`）�
 Muse に次の一文を送ってください。
 
 ```
-Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/ldm001024/wechat-ilink-muse-bridge/tree/codex/phase1-wechat-hardening
 ```
 
-Muse はリポジトリのルートにある [`AGENTS.md`](AGENTS.md) に従って、すべて自分でデプロイします。
-あなたが WeChat を手に取る必要があるのは、QR コードをスキャンするステップの 1 回だけです。
+このブランチの [AGENTS.md](AGENTS.md) に従います。QR コードを読み取ったアカウントから
+10 分以内にメッセージを送信します。アカウント ID が取得できず `BIND_CODE` が表示された場合は、
+その使い捨てコードだけをテキストで送信してください。
 
-ログイン後、オーナーを紐付けるために **10 分以内に bot へ最初のメッセージを送る** よう求められます。
-最初の送信者が Owner になり、4 部構成のウェルカムメッセージを受け取ります
-（4 つ目ではリリースリマインダーの購読について尋ねられます）。時間内に誰もメッセージを送らなかった場合は、
-再度リマインドされ、紐付けウィンドウが再び開かれます。
+Muse のツール権限は維持されます。ブリッジは送受信時に `owner_ids` を確認し、
+`$ILINK_DATA_DIR/outbox/` 直下の通常ファイルだけを添付できます。返信には `@cached` を使い、
+`login -` では `QR_CODE` の値を標準入力から渡します。認証情報や履歴は非公開で保管してください。
+全プロセスで専用の `ILINK_DATA_DIR` と `ILINK_HOOK_STATE_DIR` を共有し、`ILINK_CLIENT` を
+このブランチのクライアントに設定します。再ログインの前にドライバーを停止し、同一のアカウントと
+確認できない場合は新しい空のディレクトリを 2 つ用意して再ログインと紐付けを行います。
 
 デプロイ後に知っておくと良い日常的なフローが 1 つあります。**新しい送信者の承認** です。
 許可リスト外の人（たとえば、あなた自身の 2 つ目の WeChat アカウント）からのメッセージは無視されますが、
@@ -106,12 +109,7 @@ WeChat の会話内からは決して行えません。このロックにより�
   （30 日 / 1 万件、bot 自身のメッセージを含む）を保持します。キャッシュが存在する前の
   メッセージは後から復元できません。サーバーには
   id で取得するエンドポイントがないためです
-- **購読制のアップデートリマインダー + 一言でインストール** —
-  `version-check` は upstream の最新 Release を照会します。Owner は
-  「订阅」と返信して購読し、通知は購読した Owner にのみ
-  バージョンごとに 1 回届きます。「安装更新」と返信すると新しいリリースを
-  バックグラウンドでインストールします（まずすべてを検証してから入れ替え、失敗時はロールバックし、
-  状態ファイルには触れません）
+- **更新通知** — `version-check --notify` は許可リスト内の購読者にバージョンと固定リンクを送ります。
 - **死活監視ウォッチドッグ** — hook は実行のたびにハートビートを touch します。
   `ilink.py watchdog` は 30 分経過すると古いと判定し、15 分ごとの
   cron が最初の検出と復旧を報告します。繰り返しの古い状態は
@@ -208,13 +206,10 @@ pip install -r requirements.txt
 
 # 1. QR login (prints a QR image path; scan it with WeChat)
 python3 ilink.py qrcode
-python3 ilink.py login <qrcode-id>     # session saved to data/session.json
+python3 ilink.py login -     # session saved to data/session.json
 
-# 2. Bind the owner (required): open the 10-minute binding window, then
-#    send the bot any message. The first sender becomes the Owner and
-#    gets a four-part welcome confirming the binding (the fourth asks
-#    about subscribing to release reminders); on BIND_TIMEOUT
-#    just run the command again to reopen the window.
+# 2. Message the bot from the scanning account within 10 minutes.
+# If BIND_CODE appears, send just that code as one text message.
 python3 ilink.py bind
 
 # 3. Start long polling (--echo is a demo handler: parrots everything back)
@@ -229,7 +224,7 @@ DeepSeek、Qwen、Moonshot、ローカルの Ollama など）は、代わりに 
 設定はすべて環境変数で行います。
 
 ```bash
-LLM_API_KEY=sk-... python3 daemon.py --llm
+python3 daemon.py --llm  # supply LLM_API_KEY through a private environment
 # optional: LLM_BASE_URL (default https://api.openai.com/v1),
 #           LLM_MODEL (default gpt-4o-mini), LLM_SYSTEM_PROMPT
 ```
@@ -246,29 +241,29 @@ Docker がありません。）セッションとメディアは `./data` ボリ
 
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
-docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # message the bot within 10 min to bind the owner
+docker compose run --rm bot python3 ilink.py login -
+docker compose run --rm bot python3 ilink.py bind          # verify the scanning account or pairing code
 docker compose up -d                                       # --echo by default
 ```
 
 コマンドのチートシート：
 
 ```bash
-python3 ilink.py bind                                   # bind the owner (10-min window, first sender wins)
+python3 ilink.py bind                                   # verify scanner ID or pairing code
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
-python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
+python3 ilink.py send <user_id> @cached -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)
 python3 ilink.py typing <user_id> <start|stop>          # show/cancel "typing…"
-python3 ilink.py send-image <user_id> <ctx> <image>     # reply with an image
-python3 ilink.py send-file <user_id> <ctx> <file>       # reply with a file
-python3 ilink.py send-video <user_id> <ctx> <video>     # reply with a video
+python3 ilink.py send-image <user_id> @cached <image>     # reply with an image
+python3 ilink.py send-file <user_id> @cached <file>       # reply with a file
+python3 ilink.py send-video <user_id> @cached <video>     # reply with a video
 python3 ilink.py proactive-image <user_id> <image>      # proactively push an image
 python3 ilink.py proactive-file <user_id> <file>        # proactively push a file
 python3 ilink.py proactive-video <user_id> <video>      # proactively push a video
 python3 ilink.py version-check [--notify]              # check upstream latest Release (--notify: subscribed owners only)
 python3 ilink.py subscribe <owner_id>                  # opt in to update reminders
 python3 ilink.py unsubscribe <owner_id>                # opt out of update reminders
-python3 ilink.py update-to <tag> [--hook-dir <dir>]    # install a Release tag (two-phase, rolls back on failure)
+python3 ilink.py read-batch                             # recheck a claimed hook batch
 python3 ilink.py rollback [--hook-dir <dir>]           # restore from the newest .bak-* backup
 python3 ilink.py watchdog [--max-age-mins N]           # hook heartbeat watchdog (default 30 minutes)
 python3 ilink.py stats                                 # offline snapshot (no server calls)
@@ -339,23 +334,14 @@ python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
   ロングポーリングの接続がときどき切断されます。クライアントはバックオフして
   再接続する必要があります（ここでは対応済みです。ログの `POLL_ERROR` 行はよくあるもので、
   無害です）。
-- **アップデート：コードは自動アップグレードされますが、契約（AGENTS.md）はされません**：
-  リリースリマインダーを購読すると、新しいリリースのたびに概要付きの WeChat
-  通知が届き、「安装更新」と返信すると新しい
-  ilink.py と hook スクリプトがバックグラウンドでインストールされます（まずすべてを検証し、
-  次にすべてを入れ替え、失敗時はロールバックし、状態ファイルには決して
-  触れません）。ただし、AGENTS.md は現在自動アップグレードできず、手動で
-  変更する必要があります。リリースで契約が変更されるたびに、
-  アップデーターは新しい AGENTS.md をデプロイ先ディレクトリの AGENTS.md.new に
-  参考としてダウンロードし、アップデート後のメッセージでそのことを
-  明示します。インストールされるのはリリースタグだけで、main の最新コードや
-  任意の URL からインストールされることはありません。
+- **手動更新** — チャットからの自動インストールは無効です。Git で差分を確認し、
+  このブランチの保護を維持したままクライアント、スクリプト、手順書を一緒に更新してください。
 - **チャット内のスラッシュコマンド：未実装**：Telegram と違い、WeChat は
   `/` を入力してもコマンドメニューを表示しません。スラッシュコマンドは
   発見の入り口がない単なるプレーンテキストにすぎません。bot は LLM なので、
   自然言語ですでに同じ意図をカバーできます（「調子はどう？」、
   「さっき言ったことは忘れて」）。正確に実行しなければならない操作
-  （購読/購読解除/アップデートのインストール）は、スラッシュの代わりに
+  （購読/購読解除）は、スラッシュの代わりに
   キーワードの完全一致を使います。
 
 ## インシデントログ：bot が「--key」を送った夜

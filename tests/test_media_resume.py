@@ -136,6 +136,19 @@ class MediaDownloadTest(unittest.TestCase):
         cls.aes_key_b64 = base64.b64encode(cls.key.hex().encode("ascii")).decode("ascii")
 
     def setUp(self):
+        # Each test gets a coherent data root even when another module has
+        # already imported the client and overridden its global paths.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = mock.patch.multiple(ilink, BRIDGE=tmp.name,
+                                    MEDIA_DIR=os.path.join(tmp.name, "media"))
+        paths.start()
+        self.addCleanup(paths.stop)
+        # Only this local transport fixture is allowed to use plain loopback.
+        local = mock.patch.object(ilink, "_validate_media_url",
+                                  side_effect=lambda u: self.assertTrue(u.startswith("http://127.0.0.1:")))
+        local.start()
+        self.addCleanup(local.stop)
         # download_media_item sleeps between retries (2s, 4s, ...); skip
         # the waiting in tests.
         patcher = mock.patch.object(ilink.time, "sleep", lambda *_a: None)

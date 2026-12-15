@@ -6,15 +6,8 @@ Run from the repo root:
     python3 -m unittest discover -s tests -v
     # or: python3 tests/test_bind.py
 
-Pinned behavior (2026-10-23): binding is a dedicated, bounded setup
-window — NOT a permanent first-come mode in poll. Inside one window
-(default 600s) the first sender becomes the owner, is written to
-owner.json BEFORE the welcome goes out, and receives the welcome as
-three separate bubbles. The binding batch is only committed after the
-welcome completes; progress is persisted per bubble so a crash resumes
-instead of re-binding. A lapsed window exits 3 (BIND_TIMEOUT) so the
-deploying agent can remind the human and open a fresh window. Normal
-polling stays deny-by-default throughout.
+Use a scanner identity to verify the owner. Only the fallback for
+responses without a scanner identity uses an ephemeral pairing code.
 """
 import contextlib
 import io
@@ -94,7 +87,7 @@ class BindTest(unittest.TestCase):
             if os.path.isfile(path):
                 os.remove(path)
         with open(ilink.SESSION_FILE, "w") as f:
-            json.dump({"bot_token": "tok", "cursor": "BUF-1"}, f)
+            json.dump({"bot_token": "tok", "cursor": "BUF-1", "ilink_user_id": "owner-1"}, f)
         self.api = FakeAPI()
         self._orig_api = ilink.api
         ilink.api = self.api
@@ -103,7 +96,7 @@ class BindTest(unittest.TestCase):
     def _restore(self):
         ilink.api = self._orig_api
 
-    def test_first_sender_binds_and_gets_three_welcomes(self):
+    def test_scanner_binds_and_gets_welcome(self):
         self.api.payloads = [{
             "msgs": [make_msg(11, "owner-1", "ctx-A"), make_msg(12, "owner-1", "ctx-B")],
             "get_updates_buf": "BUF-2",
@@ -115,7 +108,7 @@ class BindTest(unittest.TestCase):
         owner = read_json("owner.json")
         self.assertEqual(owner["owner_id"], "owner-1")
         self.assertEqual(owner["owner_ids"], ["owner-1"])
-        # Exactly three bubbles, in order, to the winner, latest ctx.
+        # All welcome bubbles, in order, to the winner, latest ctx.
         self.assertEqual([t for _, _, t in self.api.sent],
                          list(ilink.WELCOME_MESSAGES))
         self.assertTrue(all(to == "owner-1" for to, _, _ in self.api.sent))
@@ -130,17 +123,17 @@ class BindTest(unittest.TestCase):
         # No leftover claim state.
         self.assertEqual(read_json("bind_state.json"), {})
 
-    def test_first_sender_wins_other_sender_queued_for_approval(self):
+    def test_unverified_first_sender_cannot_claim(self):
         self.api.payloads = [{
-            "msgs": [make_msg(1, "first"), make_msg(2, "second")],
+            "msgs": [make_msg(1, "first"), make_msg(2, "owner-1")],
             "get_updates_buf": "BUF-2",
         }]
         code, _ = run_bind()
         self.assertEqual(code, 0)
-        self.assertEqual(read_json("owner.json")["owner_id"], "first")
-        self.assertTrue(all(to == "first" for to, _, _ in self.api.sent))
+        self.assertEqual(read_json("owner.json")["owner_id"], "owner-1")
+        self.assertTrue(all(to == "owner-1" for to, _, _ in self.api.sent))
         book = read_json("unknown_senders.json")
-        self.assertEqual(book["second"]["count"], 1)
+        self.assertEqual(book["first"]["count"], 1)
         self.assertEqual(sorted(ilink.load_seen()), ["1", "2"])
 
     def test_timeout_returns_3_and_binds_nobody(self):

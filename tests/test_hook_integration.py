@@ -161,6 +161,21 @@ class HookIntegrationTest(unittest.TestCase):
         self.assertIn("new_wechat_messages", calls)
         self.assertEqual(self.pending(), {"msgs": json.loads(BATCH)["msgs"]})
 
+    def test_pending_is_private_without_context_tokens(self):
+        payload = json.loads(BATCH)
+        payload["msgs"][0]["context_token"] = "example-token"
+        self.run_hook(json.dumps(payload))
+        self.assertNotIn("context_token", self.pending()["msgs"][0])
+        path = os.path.join(self.state, "ilink-pending.json")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_poll_error_does_not_log_response(self):
+        self.run_hook("POLL_ERROR:private-detail")
+        with open(os.path.join(self.bridge, "poll.log")) as f:
+            log = f.read()
+        self.assertNotIn("private-detail", log)
+        self.assertIn("POLL_ERROR", log)
+
     def test_empty_batch_still_commits(self):
         calls = self.run_hook(EMPTY)
         self.assertNotIn("new_wechat_messages", calls)

@@ -51,6 +51,7 @@ class SubscribeTest(unittest.TestCase):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
                 os.remove(path)
+        ilink._save_json_atomic(ilink._owner_path(), {"owner_ids": ["o1", "o2", "o9"]})
 
     def test_subscribe_adds_and_is_idempotent(self):
         code, out = run_cmd(ilink.cmd_subscribe, "o1")

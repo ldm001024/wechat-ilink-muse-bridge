@@ -35,6 +35,7 @@ import ilink  # noqa: E402
 
 def _pin_paths(testcase):
     ilink.BRIDGE = DATA_DIR
+    ilink.save_owner("u1")
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
     ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
@@ -240,7 +241,7 @@ class LedgerWriteFailureTest(unittest.TestCase):
         self.assertEqual(_ledger()["k-mark-fail"]["status"], "sent")
 
     def test_media_intent_write_failure_aborts_before_upload(self):
-        path = os.path.join(DATA_DIR, "pic.jpg")
+        path = os.path.join(ilink._outbox_dir(), "pic.jpg")
         with open(path, "wb") as f:
             f.write(b"fake-jpeg")
         uploads = mock.Mock()
@@ -260,7 +261,7 @@ class LedgerWriteFailureTest(unittest.TestCase):
 class MediaCapTest(unittest.TestCase):
     def setUp(self):
         _pin_paths(self)
-        self.path = os.path.join(DATA_DIR, "pic.jpg")
+        self.path = os.path.join(ilink._outbox_dir(), "pic.jpg")
         with open(self.path, "wb") as f:
             f.write(b"fake-jpeg")
 
@@ -270,31 +271,19 @@ class MediaCapTest(unittest.TestCase):
                 "cipher_size": 10, "md5": "m", "rawsize": 3}
 
     def test_oversize_refused_before_read_or_upload(self):
-        # A nonexistent path plus a huge reported size must hit the
-        # size refusal, not a read error: the size check precedes any
-        # read. A real small file with a huge reported size must also
-        # never reach the uploader.
+        # Bound the open descriptor, not an earlier path stat.
         uploads = mock.Mock(side_effect=self._fake_upload)
-        with mock.patch("os.path.getsize",
-                        return_value=ilink.MEDIA_MAX_BYTES + 1), \
+        with mock.patch.object(ilink, "MEDIA_MAX_BYTES", 3), \
                 mock.patch.object(ilink, "_upload_media", uploads):
-            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
-                             "/nonexistent/pic.jpg", 2)
+            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1", self.path, 2)
             self.assertEqual(code, 1)
             self.assertIn("MEDIA_TOO_LARGE", out)
-            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
-                             self.path, 2)
-            self.assertEqual(code, 1)
-            self.assertIn("MEDIA_TOO_LARGE", out)
-        self.assertEqual(uploads.call_count, 0)
+        uploads.assert_not_called()
 
     def test_at_cap_size_still_sends(self):
-        # Exactly at the cap is allowed; only strictly over refuses.
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
-        with mock.patch("os.path.getsize",
-                        return_value=ilink.MEDIA_MAX_BYTES), \
-                mock.patch.object(ilink, "_upload_media",
-                                  side_effect=self._fake_upload), \
+        with mock.patch.object(ilink, "MEDIA_MAX_BYTES", len(b"fake-jpeg")), \
+                mock.patch.object(ilink, "_upload_media", side_effect=self._fake_upload), \
                 mock.patch.object(ilink, "api", api):
             code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
                              self.path, 2)

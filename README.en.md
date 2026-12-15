@@ -1,7 +1,7 @@
 # wechat-ilink-muse-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/ldm001024/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ldm001024/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
+[![Upstream release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
@@ -34,17 +34,21 @@ a standalone `daemon.py`, and the Muse hook setup used in production.
 Send this sentence to your Muse:
 
 ```
-Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/ldm001024/wechat-ilink-muse-bridge/tree/codex/phase1-wechat-hardening
 ```
 
-It will deploy everything itself by following [`AGENTS.md`](AGENTS.md) in the
-repo root — you only need to pick up WeChat once, at the QR-scan step.
+Follow this branch's [AGENTS.md](AGENTS.md). Scan the QR code and message
+the bot from the scanning account within ten minutes. If the service omits
+the scanner ID, send only the one-time `BIND_CODE` shown privately at setup.
 
-After login it will ask you to **send the bot a first message within 10
-minutes** to bind the owner: the first sender becomes the Owner and
-receives a four-part welcome (the fourth asks about subscribing to
-release reminders); if nobody messages in time, it reminds
-you again and reopens the binding window.
+This fork preserves Muse tool permissions. The bridge checks `owner_ids` for
+both directions. Only regular files staged directly in `$ILINK_DATA_DIR/outbox/`
+can be sent as attachments. Use `@cached` for replies, and supply `QR_CODE`
+via stdin for `login -`. Keep credentials, poll output and local history private.
+Use the same private `ILINK_DATA_DIR` and `ILINK_HOOK_STATE_DIR` in all processes
+and point `ILINK_CLIENT` at this checkout's client. Stop the old driver before
+re-login. If identity continuity cannot be verified, use two fresh directories,
+rescan and bind again. Keep the old state separate.
 
 One day-to-day flow worth knowing once deployed: **approving a new
 sender**. A message from someone outside the allowlist (say, your own
@@ -110,12 +114,7 @@ keeps a stranger from talking their way onto the allowlist.
   (30 days / 10k entries, including the bot's own messages). Messages
   from before the cache existed can't be recovered afterwards — the
   server offers no fetch-by-id endpoint
-- **Subscription update reminders + one-sentence install** —
-  `version-check` queries the upstream latest Release; owners opt in by
-  replying "subscribe", notifications go only to subscribed owners once
-  per version, and replying "install update" installs the new release
-  in the background (verify everything first, then swap, roll back on
-  failure, state files untouched)
+- **Opt-in reminders** — `version-check --notify` sends a version and a fixed upstream link to allowlisted subscribers.
 - **Liveness watchdog** — the hook touches a heartbeat every run;
   `ilink.py watchdog` flags staleness after 30 minutes, a 15-minute
   cron reports the first sighting and the recovery, repeat staleness
@@ -214,13 +213,10 @@ pip install -r requirements.txt
 
 # 1. QR login (prints a QR image path; scan it with WeChat)
 python3 ilink.py qrcode
-python3 ilink.py login <qrcode-id>     # session saved to data/session.json
+python3 ilink.py login -     # session saved to data/session.json
 
-# 2. Bind the owner (required): open the 10-minute binding window, then
-#    send the bot any message. The first sender becomes the Owner and
-#    gets a four-part welcome confirming the binding (the fourth asks
-#    about subscribing to release reminders); on BIND_TIMEOUT
-#    just run the command again to reopen the window.
+# 2. Message the bot from the scanning account within 10 minutes.
+# If BIND_CODE appears, send just that code as one text message.
 python3 ilink.py bind
 
 # 3. Start long polling (--echo is a demo handler: parrots everything back)
@@ -235,7 +231,7 @@ DeepSeek, Qwen, Moonshot, a local Ollama, ...), use `--llm` mode instead —
 configuration is all environment variables:
 
 ```bash
-LLM_API_KEY=sk-... python3 daemon.py --llm
+python3 daemon.py --llm  # supply LLM_API_KEY through a private environment
 # optional: LLM_BASE_URL (default https://api.openai.com/v1),
 #           LLM_MODEL (default gpt-4o-mini), LLM_SYSTEM_PROMPT
 ```
@@ -252,29 +248,29 @@ don't have Docker anyway.) Session and media persist in the `./data` volume:
 
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
-docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # message the bot within 10 min to bind the owner
+docker compose run --rm bot python3 ilink.py login -
+docker compose run --rm bot python3 ilink.py bind          # verify the scanning account or pairing code
 docker compose up -d                                       # --echo by default
 ```
 
 Command cheat sheet:
 
 ```bash
-python3 ilink.py bind                                   # bind the owner (10-min window, first sender wins)
+python3 ilink.py bind                                   # verify scanner ID or pairing code
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
-python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
+python3 ilink.py send <user_id> @cached -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)
 python3 ilink.py typing <user_id> <start|stop>          # show/cancel "typing…"
-python3 ilink.py send-image <user_id> <ctx> <image>     # reply with an image
-python3 ilink.py send-file <user_id> <ctx> <file>       # reply with a file
-python3 ilink.py send-video <user_id> <ctx> <video>     # reply with a video
+python3 ilink.py send-image <user_id> @cached <image>     # reply with an image
+python3 ilink.py send-file <user_id> @cached <file>       # reply with a file
+python3 ilink.py send-video <user_id> @cached <video>     # reply with a video
 python3 ilink.py proactive-image <user_id> <image>      # proactively push an image
 python3 ilink.py proactive-file <user_id> <file>        # proactively push a file
 python3 ilink.py proactive-video <user_id> <video>      # proactively push a video
 python3 ilink.py version-check [--notify]              # check upstream latest Release (--notify: subscribed owners only)
 python3 ilink.py subscribe <owner_id>                  # opt in to update reminders
 python3 ilink.py unsubscribe <owner_id>                # opt out of update reminders
-python3 ilink.py update-to <tag> [--hook-dir <dir>]    # install a Release tag (two-phase, rolls back on failure)
+python3 ilink.py read-batch                             # recheck a claimed hook batch
 python3 ilink.py rollback [--hook-dir <dir>]           # restore from the newest .bak-* backup
 python3 ilink.py watchdog [--max-age-mins N]           # hook heartbeat watchdog (default 30 minutes)
 python3 ilink.py stats                                 # offline snapshot (no server calls)
@@ -346,23 +342,15 @@ The data directory defaults to `./data/` and can be overridden with the
   occasionally cut long-polling connections; the client must back off and
   reconnect (handled here — `POLL_ERROR` lines in the log are regulars and
   harmless).
-- **Updates: code auto-upgrades, the contract (AGENTS.md) does not**:
-  after subscribing to release reminders, a new release brings a WeChat
-  notification with a summary, and replying "安装更新" installs the new
-  ilink.py and hook scripts in the background (verify everything first,
-  then swap everything, roll back on failure, state files never
-  touched). But AGENTS.md currently cannot auto-upgrade and must be
-  changed manually — whenever a release changes the contract, the
-  updater downloads the new AGENTS.md to AGENTS.md.new in the deployment
-  directory for reference, and the post-update message says so
-  explicitly. Only release tags are installed, never the latest code on
-  main, and never from an arbitrary URL.
+- **Manual updates** — chat replies never trigger the bridge installer.
+  Review upstream changes in Git, keep this fork's safeguards and update
+  the client, hook and deployment instructions together.
 - **In-chat slash commands: not implemented**: unlike Telegram, WeChat
   shows no command menu when you type `/` — a slash command is just
   plain text with no discovery entry point. The bot is an LLM, so
   natural language already covers the same intents ("how are you
   doing?", "forget what I said above"); actions that must execute
-  exactly (subscribe/unsubscribe/install update) use exact keyword
+  exactly (subscribe/unsubscribe) use exact keyword
   matching instead of slashes.
 
 ## Incident log: the night the bot sent "--key"

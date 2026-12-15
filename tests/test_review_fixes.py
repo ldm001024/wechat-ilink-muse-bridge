@@ -89,7 +89,7 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(out.getvalue())  # must parse as a single document
         self.assertEqual(len(data["msgs"]), 1)
-        self.assertEqual(data["msgs"][0]["media_error"], "boom")
+        self.assertEqual(data["msgs"][0]["media_error"], "RuntimeError")
         self.assertEqual(data["commit"]["ids"], ["987001"])
 
     def test_voice_playtime_maps_to_duration(self):

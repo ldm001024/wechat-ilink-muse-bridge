@@ -32,6 +32,7 @@ import ilink  # noqa: E402
 
 def _pin_paths(testcase):
     ilink.BRIDGE = DATA_DIR
+    ilink.save_owner("u1")
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
     ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
@@ -76,7 +77,8 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         e = lines[0]
         self.assertEqual(e["direction"], "send")
-        self.assertEqual(e["to"], "u1")
+        self.assertNotIn("u1", e.values())
+        self.assertRegex(e["to"], r"^[0-9a-f]{16}$")
         self.assertEqual(e["result"], "ok")
         self.assertEqual(e["attempt"], 1)
         self.assertTrue(e["client_id"].startswith("muse-wechat-"))
@@ -224,7 +226,7 @@ class LedgerTest(unittest.TestCase):
                               "encrypt_type": 1},
                     "cipher_size": 10, "md5": "m", "rawsize": 3}
 
-        path = os.path.join(DATA_DIR, "pic.jpg")
+        path = os.path.join(ilink._outbox_dir(), "pic.jpg")
         with open(path, "wb") as f:
             f.write(b"fake-jpeg")
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})

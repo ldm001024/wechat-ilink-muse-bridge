@@ -30,6 +30,7 @@ import ilink  # noqa: E402
 
 def _pin_paths(testcase):
     ilink.BRIDGE = DATA_DIR
+    ilink.save_owner("u1")
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
     ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")

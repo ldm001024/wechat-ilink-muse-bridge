@@ -1,5 +1,8 @@
 # The Muse hook variant: long polling inside Muse's hook mechanism
 
+Use the same private per-account `ILINK_DATA_DIR` and `ILINK_HOOK_STATE_DIR` for all processes. Point `ILINK_CLIENT` at the matching client.
+After each claim and `touch`, including warm follow-ups, use `python3 "$ILINK_CLIENT" read-batch`. Pass only the returned `msgs` to Muse, grouped by sender. Clean up an empty batch and retain the claim on error.
+Reply with `@cached` and stage attachments directly in `$ILINK_DATA_DIR/outbox/`. Keep codes, tokens and chat content out of logs.
 [中文](README.md) | [English](README.en.md)
 
 `daemon.py` is a resident long-polling loop for ordinary environments. But

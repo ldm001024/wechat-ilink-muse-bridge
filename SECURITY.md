@@ -1,9 +1,20 @@
 # Security Policy
 
-## Supported versions
+## Deployment boundaries
 
-Only the latest `main` branch is supported. There are no versioned
-releases yet; if you deploy this project, track `main`.
+Use a reviewed commit of this fork. Upstream release reminders are informational.
+Keep the client, hook and deployment instructions on the same revision.
+The bridge verifies owner binding, checks the current allowlist for inbound
+and outbound traffic, and limits attachment reads to private outbox files.
+It preserves Muse's tool permissions. Other tools may still read, modify
+and transmit data. Only approve accounts you personally control.
+
+Use private, separate data and hook state directories for each account.
+New private state files use mode `0600` on POSIX. Review permissions on
+pre-existing data. Local queues, quote caches, media and optional model
+history may contain plaintext even when operational logs omit chat text.
+Keep `poll` and pairing output private. For the hook, use `read-batch`
+after claiming a batch and `@cached` when replying.
 
 ## Reporting a vulnerability
 

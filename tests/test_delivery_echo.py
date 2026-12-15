@@ -34,6 +34,7 @@ import ilink  # noqa: E402
 
 def _pin_paths(testcase):
     ilink.BRIDGE = DATA_DIR
+    ilink.save_owner("u1")
     ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
     ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
     ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
@@ -106,7 +107,7 @@ class RecordCheckTest(unittest.TestCase):
                    if e.get("result") == "no_echo"]
         self.assertEqual(len(no_echo), 1)
         self.assertEqual(no_echo[0]["direction"], "delivery")
-        self.assertEqual(no_echo[0]["to"], "u1")
+        self.assertNotEqual(no_echo[0]["to"], "u1")
         self.assertEqual(no_echo[0]["client_id"], "c-old")
 
     def test_fresh_without_echo_stays_pending(self):

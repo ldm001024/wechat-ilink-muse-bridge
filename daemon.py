@@ -37,9 +37,9 @@ recovery, closed-loop alerting), use the Muse hook driver in
 examples/muse-hook/ instead.
 
 Usage:
-  python3 ilink.py qrcode && python3 ilink.py login <qrcode>   # once
-  python3 ilink.py bind          # once: 10-min window, first sender = owner
-  python3 daemon.py              # log incoming bursts, reply nothing
+  python3 ilink.py qrcode && python3 ilink.py login -   # supply QR_CODE on stdin
+  python3 ilink.py bind          # once: 10-min verified owner binding
+  python3 daemon.py              # log item counts, reply nothing
   python3 daemon.py --echo       # reply once per burst (demo handler)
   python3 daemon.py --llm        # reply with an LLM (example handler)
 
@@ -66,7 +66,7 @@ import os
 import subprocess
 import sys
 import time
-import traceback
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -181,7 +181,7 @@ def acquire_driver_lock_or_exit():
         sys.exit(2)
     lock_path = os.path.join(state_dir, DRIVER_LOCK_NAME)
     try:
-        os.makedirs(state_dir, exist_ok=True)
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
         lock = try_acquire_driver_lock(lock_path)
         if lock is None:
             print("DRIVER_LOCK: another driver already holds "
@@ -195,7 +195,7 @@ def acquire_driver_lock_or_exit():
         # warning says so instead of pretending otherwise.
         fallback = os.path.join(DATA_DIR, DRIVER_LOCK_NAME)
         try:
-            os.makedirs(DATA_DIR, exist_ok=True)
+            os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
             lock = try_acquire_driver_lock(fallback)
             if lock is None:
                 print("DRIVER_LOCK: another daemon already holds "
@@ -254,13 +254,12 @@ def commit_batch(commit):
             timeout=30,
         )
     except Exception as e:
-        print(f"COMMIT_FAILED: commit subprocess error: {e}; "
+        print(f"COMMIT_FAILED: commit subprocess error: {type(e).__name__}; "
               "batch will be re-fetched next round", flush=True)
         return False
     if r.returncode != 0 or "COMMIT_OK" not in (r.stdout or ""):
-        detail = (r.stdout or "").strip()[:200] or (r.stderr or "").strip()[:200]
         print(f"COMMIT_FAILED: ilink.py commit exited {r.returncode}: "
-              f"{detail}; batch will be re-fetched next round", flush=True)
+              "batch will be re-fetched next round", flush=True)
         return False
     return True
 
@@ -343,15 +342,19 @@ def _typing(user, word):
 
 def handle_burst(msgs, echo=False, llm=False):
     """One user turn. Replace this with your own agent/LLM call."""
+    from ilink import load_owner_ids
     by_user = {}
     for m in msgs:
         by_user.setdefault(m["from_user_id"], []).append(m)
     for user, items in by_user.items():
+        # A sender can be revoked while we are collecting a burst.
+        if user not in load_owner_ids():
+            continue
         texts = [i.get("text") or f"[{i.get('kind')}]" for i in items]
-        print(f"[{time.strftime('%H:%M:%S')}] {user}: " + " / ".join(texts), flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] incoming items={len(items)}", flush=True)
         if not (echo or llm):
             continue
-        ctx = items[-1]["context_token"]  # always reply with the latest ctx
+        # Resolve the newest context from the private cache, off the command line.
         if llm:
             reply = llm_reply(user, " ".join(texts))
         else:
@@ -365,7 +368,7 @@ def handle_burst(msgs, echo=False, llm=False):
             # silently ignoring it used to commit the batch anyway and
             # lose the reply. Timeout/OSError still raise on their own.
             send_args = [sys.executable, os.path.join(HERE, "ilink.py"),
-                         "send", user, ctx, "-"]
+                         "send", user, "@cached", "-"]
             first_id = items[0].get("message_id")
             if first_id is not None:
                 send_args += ["--key", str(first_id)]
@@ -374,9 +377,7 @@ def handle_burst(msgs, echo=False, llm=False):
                 capture_output=True,
             )
             if r.returncode != 0:
-                detail = ((r.stdout or "") + (r.stderr or "")).strip()[:200]
-                raise RuntimeError(
-                    f"send to {user} exited {r.returncode}: {detail}")
+                raise RuntimeError(f"send exited {r.returncode}")
         finally:
             _typing(user, "stop")
 
@@ -401,7 +402,7 @@ LLM_SYSTEM_PROMPT = os.environ.get(
     "LLM_SYSTEM_PROMPT", "你是一个微信聊天助手，回复简短、口语化，用中文。"
 )
 LLM_HISTORY = 10  # messages per user kept as context
-DATA_DIR = os.environ.get("ILINK_DATA_DIR", "./data")
+DATA_DIR = os.environ.get("ILINK_DATA_DIR", os.path.join(HERE, "data"))
 HISTORY_FILE = os.path.join(DATA_DIR, "llm_history.json")
 _history = None  # loaded lazily from HISTORY_FILE on first use
 
@@ -420,14 +421,17 @@ def _load_history():
 
 def _save_history():
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = f"{HISTORY_FILE}.tmp-{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(_history, f, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, HISTORY_FILE)
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=DATA_DIR, prefix=".history-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(_history, f, ensure_ascii=False)
+            os.replace(tmp, HISTORY_FILE)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
     except Exception as e:
-        print(f"[llm] could not persist history: {e}", flush=True)
+        print(f"[llm] could not persist history: {type(e).__name__}", flush=True)
 
 
 def llm_reply(user, text):
@@ -453,7 +457,7 @@ def llm_reply(user, text):
             data = json.loads(resp.read())
         reply = data["choices"][0]["message"]["content"].strip()
     except Exception as e:  # network error, bad key, unexpected payload...
-        print(f"[llm] request failed: {e}", flush=True)
+        print(f"[llm] request failed: {type(e).__name__}", flush=True)
         return "（LLM 调用失败，看一下 daemon 的日志）"
     hist += [
         {"role": "user", "content": text},
@@ -469,17 +473,21 @@ def main():
     echo = "--echo" in sys.argv and not llm
     if llm and not LLM_API_KEY:
         print(
-            "LLM_API_KEY is not set. Example:\n"
-            "  LLM_API_KEY=sk-... python3 daemon.py --llm\n"
+            "Set LLM_API_KEY in the private service environment.\n"
             "Optional: LLM_BASE_URL, LLM_MODEL, LLM_SYSTEM_PROMPT (see docstring).",
             flush=True,
         )
         sys.exit(1)
-    # Shared driver lock: refuse to become a second driver. The held
-    # lock object must stay alive for the daemon's lifetime (closing
-    # it releases the flock), so it is kept in a module-global.
-    global _driver_lock
-    _driver_lock = acquire_driver_lock_or_exit()
+    # Hold the lock through the last commit, even on early exit.
+    lock = acquire_driver_lock_or_exit()
+    try:
+        _run_loop(echo, llm)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _run_loop(echo, llm):
     backoff = 1
     handle_failures = 0
     noticed_expired = False
@@ -487,14 +495,14 @@ def main():
     while True:
         try:
             status, msgs, commit = poll_once()
-        except Exception:
+        except Exception as exc:
+            print(type(exc).__name__, file=sys.stderr)
             # poll_once itself can raise (e.g. the subprocess times out
             # after 180s). That used to kill the whole daemon; now it is
             # just a failed round — log, back off, keep looping. The
             # cursor has not advanced, so nothing is lost.
             print("POLL_EXCEPTION: poll_once raised; sleeping and continuing",
                   flush=True)
-            traceback.print_exc()
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
             continue
@@ -520,13 +528,13 @@ def main():
                 burst, commits = collect_burst(msgs, commits)
                 handle_burst(burst, echo=echo, llm=llm)
                 handle_failures = 0
-            except Exception:
+            except Exception as exc:
+                print(type(exc).__name__, file=sys.stderr)
                 handle_failures += 1
                 delay = min(2 ** handle_failures, 60)
                 print("HANDLE_FAILED: burst handling raised; skipping "
                       "commit, batch will be re-fetched next round",
                       flush=True)
-                traceback.print_exc()
                 if handle_failures == 5:
                     # A permanently failing handler ("poison batch")
                     # used to spin every ~35s and flood the log

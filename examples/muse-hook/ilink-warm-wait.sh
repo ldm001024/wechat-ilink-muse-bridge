@@ -23,6 +23,7 @@
 #      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
 #      ILINK_WARM_POLL (default 5).
 set -uo pipefail
+umask 077
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
 WARM=$STATE_DIR/ilink-warm.json

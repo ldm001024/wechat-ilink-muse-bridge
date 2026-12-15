@@ -1,5 +1,8 @@
 # Muse hook 变体：把“长轮询”塞进 Muse 的 hook 机制里
 
+为每个账号单独设置私有的 `ILINK_DATA_DIR` 和 `ILINK_HOOK_STATE_DIR`，并将 `ILINK_CLIENT` 指向同版本的 `ilink.py`。所有组件使用相同的设置。
+每次用 `mv` 认领队列并 `touch` 后，运行 `python3 "$ILINK_CLIENT" read-batch`，只把返回的 `msgs` 交给 Muse。空批次直接清理，读取失败保留现场。热启动也要重新校验，按发信人分开处理。
+回复使用 `@cached`，附件必须位于 `$ILINK_DATA_DIR/outbox/` 直属目录。不要记录令牌、配对码或消息正文。
 [中文](README.md) | [English](README.en.md)
 
 `daemon.py` 是给普通环境用的常驻长轮询循环。但 Muse 运行时里已经有
@@ -34,7 +37,7 @@
   回收，活着但慢的 worker 停 touch 也会被误判死亡、批次被重新唤醒
   导致双 worker 各回一遍。
 - **发送幂等键**：回复某批次时，把该批次首条消息的 `message_id`
-  作 `--key` 传给 send（例：`ilink.py send <to> <ctx> - --key <message_id>`）；
+  作 `--key` 传给 send（例：`ilink.py send <to> @cached - --key <message_id>`）；
   同一 key 的重复调用直接回 `SEND_ALREADY_SENT` 而不重发——这拦的是
   "两次独立调用各带新 client_id"这类服务端去重拦不住的重复。拆成多
   气泡时每个气泡的 key 要加气泡序号后缀（如 `<message_id>-1`、

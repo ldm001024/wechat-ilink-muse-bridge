@@ -13,7 +13,7 @@ and commit failures were swallowed without even a return-code check.
 Now, as an explicitly demoted example driver, it handles first and
 commits after, with these pinned semantics:
 
-  - handler raises        -> no commit attempted, traceback logged as
+  - handler raises        -> no commit attempted, exception class logged as
                              HANDLE_FAILED, the loop carries on;
   - normal path           -> commit strictly after handling;
   - commit exits nonzero  -> COMMIT_FAILED logged, nothing raises,
@@ -129,7 +129,7 @@ class HandleThenCommitTest(MainLoopHarness):
         self.assertEqual(commits, [COMMIT2])
         # Handler failure and commit failure are distinguishable in logs.
         self.assertIn("HANDLE_FAILED", out)
-        self.assertIn("RuntimeError", err)  # traceback went to stderr
+        self.assertIn("RuntimeError", err)  # only exception type on stderr
         self.assertNotIn("COMMIT_FAILED", out)
 
 
@@ -225,6 +225,9 @@ class HandleSendReturncodeTest(unittest.TestCase):
     raises (so main skips the commit), and the send carries --key."""
 
     def setUp(self):
+        allowed = mock.patch("ilink.load_owner_ids", return_value={"u1"})
+        allowed.start()
+        self.addCleanup(allowed.stop)
         self.send_calls = []
         self._orig_run = daemon.subprocess.run
         daemon.subprocess.run = self._fake_run
@@ -247,8 +250,24 @@ class HandleSendReturncodeTest(unittest.TestCase):
             self._handle([msg])
         self.assertEqual(len(self.send_calls), 1)
         args = self.send_calls[0]
+        self.assertIn("@cached", args)
+        self.assertNotIn("ctx-1", args)
         self.assertIn("--key", args)
         self.assertEqual(args[args.index("--key") + 1], "4242")
+
+    def test_logging_redacts_message_and_identity(self):
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            daemon.handle_burst([MSG])
+        self.assertIn("incoming items=1", log.getvalue())
+        for value in ("u1", "hello", "ctx-1"):
+            self.assertNotIn(value, log.getvalue())
+
+    def test_revoked_during_collection_skips_model_and_delivery(self):
+        with mock.patch("ilink.load_owner_ids", return_value=set()), \
+                mock.patch.object(daemon, "llm_reply") as model:
+            daemon.handle_burst([MSG], llm=True)
+        model.assert_not_called()
+        self.assertEqual(self.send_calls, [])
 
     def test_zero_send_exit_returns_normally(self):
         self.send_result = subprocess.CompletedProcess([], 0, stdout="SEND_OK")
@@ -281,6 +300,18 @@ class HandleSendReturncodeTest(unittest.TestCase):
         finally:
             daemon.commit_batch = orig_commit
             harness._restore()
+
+
+class DriverLifetimeTest(unittest.TestCase):
+    def test_interrupt_releases_driver_lock(self):
+        lock = mock.Mock()
+        with mock.patch.object(sys, "argv", ["daemon.py"]), \
+                mock.patch.object(daemon, "acquire_driver_lock_or_exit", return_value=lock), \
+                mock.patch.object(daemon, "poll_once", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                daemon.main()
+        lock.close.assert_called_once_with()
 
 
 class PollOnceTest(unittest.TestCase):

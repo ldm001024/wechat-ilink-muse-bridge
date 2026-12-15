@@ -21,8 +21,6 @@ repairs themselves (M1-M5, L1-L15, S2/S3/S5 as applicable):
 - L9: commit rejects non-list ids / non-string cursor / non-object payload
 - L10: poll normalizes a numeric from_user_id to str before the owner check
 - L11: CLI integer args reject garbage with usage + exit 2, no traceback
-- L12: update-to verifies a published sha256 when present, and warns
-  (without failing) when the AGENTS.md download fails
 - L13: concurrent version-notify runs send each owner exactly once, and
   no subscribers is a quiet success (0)
 - L14: login QR refreshes do not stretch the original deadline
@@ -39,7 +37,6 @@ Run from the repo root:
 """
 import base64
 import contextlib
-import hashlib
 import io
 import itertools
 import json
@@ -72,7 +69,6 @@ def _pin_paths():
     ilink.MEDIA_DIR = os.path.join(DATA_DIR, "media")
     ilink.VERSION_NOTIFY_FILE = os.path.join(DATA_DIR, "version_notify.json")
     ilink.VERSION_NOTIFY_LOCK_FILE = os.path.join(DATA_DIR, "version_notify.lock")
-    ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
     os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
 
 
@@ -89,6 +85,8 @@ class Review29Test(unittest.TestCase):
                     os.unlink(path)
                 else:
                     shutil.rmtree(path, ignore_errors=True)
+
+        ilink._save_json_atomic(ilink._owner_path(), {"owner_ids": ["owner-1", "u1"]})
 
     def _run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -354,68 +352,6 @@ class CliIntArgsTest(Review29Test):
             self.assertIn("usage:", err, argv)
 
 
-class UpdateToReviewTest(Review29Test):
-    NEW_ILINK = 'VERSION = "1.3.0"\nprint("new")\n'
-
-    def setUp(self):
-        super().setUp()
-        self._old_version = ilink.VERSION
-        ilink.VERSION = "1.2.0"
-        self.addCleanup(setattr, ilink, "VERSION", self._old_version)
-        self.script = os.path.join(DATA_DIR, "ilink.py")
-        with open(self.script, "w") as f:
-            f.write('VERSION = "1.2.0"\nprint("old")\n')
-
-    def _run_update(self, notes_body, compare_files, agents_content):
-        def fake_json(url):
-            if "compare" in url:
-                return {"files": [{"filename": fn} for fn in compare_files]}
-            if "/releases/tags/" in url:
-                return {"body": notes_body}
-            raise AssertionError(f"unexpected json url: {url}")
-
-        def fake_text(url):
-            if url.endswith("/ilink.py"):
-                return self.NEW_ILINK
-            if url.endswith("/AGENTS.md"):
-                return agents_content
-            raise AssertionError(f"unexpected text url: {url}")
-
-        with mock.patch.object(ilink, "_github_get_json",
-                               side_effect=fake_json), \
-                mock.patch.object(ilink, "_github_get_text",
-                                  side_effect=fake_text):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = ilink.cmd_update_to("v1.3.0", script_path=self.script)
-        return code, buf.getvalue()
-
-    def test_hash_mismatch_refuses_and_replaces_nothing(self):
-        code, out = self._run_update(
-            "ilink.py sha256: " + "0" * 64, ["ilink.py"], None)
-        self.assertEqual(code, 1)
-        self.assertIn("UPDATE_FAILED:verify:hash_mismatch", out)
-        with open(self.script) as f:
-            self.assertIn('VERSION = "1.2.0"', f.read())
-
-    def test_hash_match_installs(self):
-        digest = hashlib.sha256(self.NEW_ILINK.encode()).hexdigest()
-        code, out = self._run_update(
-            f"ilink.py sha256: {digest}", ["ilink.py"], None)
-        self.assertEqual(code, 0, out)
-        with open(self.script) as f:
-            self.assertIn('VERSION = "1.3.0"', f.read())
-
-    def test_agents_download_failure_warns_but_updates(self):
-        code, out = self._run_update(
-            "", ["ilink.py", "AGENTS.md"], None)
-        self.assertEqual(code, 0, out)
-        self.assertIn("CONTRACT:AGENTS.md:download-failed", out)
-        self.assertFalse(os.path.exists(os.path.join(DATA_DIR, "AGENTS.md.new")))
-        with open(self.script) as f:
-            self.assertIn('VERSION = "1.3.0"', f.read())
-
-
 class MediaCapTest(Review29Test):
     def setUp(self):
         super().setUp()
@@ -492,12 +428,13 @@ class HealthTailTest(Review29Test):
         with open(os.path.join(DATA_DIR, "poll.log"), "w") as f:
             for i in range(5000):
                 f.write(f"filler line {i} padding padding padding\n")
-            f.write("POLL_LAST_LINE_MARKER\n")
+            f.write("POLL_ERROR:private text\n")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = ilink.cmd_health(offline=True)
         self.assertEqual(code, 0)
-        self.assertIn("POLL_LAST_LINE_MARKER", buf.getvalue())
+        self.assertIn("POLL_ERROR", buf.getvalue())
+        self.assertNotIn("private text", buf.getvalue())
 
 
 class DaemonBackoffTest(Review29Test):

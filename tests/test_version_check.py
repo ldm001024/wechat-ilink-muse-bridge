@@ -3,7 +3,7 @@
 
 version-check compares the local VERSION constant with the upstream
 latest release tag. With --notify it sends one proactive notification
-per release tag (recorded in version_notify.json) to the primary owner
+per release tag (recorded in version_notify.json) to each allowed subscriber
 with a cached context_token.
 
 Run from the repo root:
@@ -85,7 +85,6 @@ class VersionCheckTest(unittest.TestCase):
         ilink.QUOTE_CACHE_FILE = os.path.join(DATA_DIR, "quote_cache.json")
         ilink.QUOTE_CACHE_LOCK_FILE = os.path.join(DATA_DIR, "quote_cache.lock")
         ilink.VERSION_NOTIFY_FILE = os.path.join(DATA_DIR, "version_notify.json")
-        ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
@@ -139,21 +138,14 @@ class VersionCheckTest(unittest.TestCase):
         with open(ilink.VERSION_NOTIFY_FILE) as f:
             state = json.load(f)
         self.assertEqual(state["notified"], {"owner-1": "v1.3.0"})
-        # Notify text: version, release-notes excerpt, release link,
-        # and the install/postpone question.
+        # Remote release prose and install prompts must not reach the chat.
         self.assertEqual(len(MSGS), 1)
         text = MSGS[0]["item_list"][0]["text_item"]["text"]
         self.assertIn("v1.3.0", text)
-        self.assertIn("修复了 X 问题", text)
-        self.assertIn("https://example.com/releases/v1.3.0", text)
-        self.assertIn("安装更新", text)
-        self.assertIn("暂时别了", text)
-        # Offer marker: tag + owners + fresh timestamp.
-        with open(os.path.join(DATA_DIR, "update_offer.json")) as f:
-            offer = json.load(f)
-        self.assertEqual(offer["tag"], "v1.3.0")
-        self.assertEqual(offer["owners"], ["owner-1"])
-        self.assertEqual(ilink.UPDATE_OFFER_TTL, 86400)
+        self.assertNotIn("修复了 X 问题", text)
+        self.assertNotIn("example.com", text)
+        self.assertNotIn("安装更新", text)
+        self.assertFalse(os.path.exists(os.path.join(DATA_DIR, "update_offer.json")))
         # Second run for the same tag sends nothing.
         code, _ = run_check(notify=True)
         self.assertEqual(code, 0)

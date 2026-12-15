@@ -25,7 +25,9 @@
 #   - 每轮拿锁成功后 touch ilink-heartbeat；安静轮次不写 poll.log，
 #     唯独心跳能证明 hook 活着，供 ilink.py watchdog 看门
 set -euo pipefail
+umask 077
 source "$HATCH_HOOK_RUNTIME"
+umask 077
 
 # Paths are parameterized for this public example. In production these point
 # at the bridge's data dir and the hook state dir.
@@ -34,7 +36,8 @@ BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
 # ~/hooks/state) — the two MUST agree or health inspects an empty dir.
 # ILINK_HOOK_STATE is the legacy name, still honored as an alias.
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$BRIDGE"
+export ILINK_DATA_DIR="$BRIDGE"
 # 单实例锁：用 fd 持有 flock 到脚本结束（不要用 flock 命令包裹子命令，
 # 那样会漏掉段落）。拿不到锁 = 已有实例在跑，安静退出即可，不是错误。
 exec 9>"$STATE_DIR/ilink-watch.lock"
@@ -64,6 +67,7 @@ WARM=$STATE_DIR/ilink-warm.json
 COMMIT_PENDING=$STATE_DIR/ilink-commit-pending.json
 RESCAN=$BRIDGE/rescan_notified
 POLLLOG=$BRIDGE/poll.log
+if [ -f "$POLLLOG" ]; then chmod 600 "$POLLLOG"; fi
 ALERT=$BRIDGE/alert-state.json
 DRY=${HATCH_HOOK_DRY_RUN:-0}
 NOW=$(date +%s)
@@ -274,7 +278,12 @@ else
     # POLL_ERROR，或 poll 进程硬崩溃（空输出/非法 JSON/缺 msgs 字段）。
     # 崩溃若不进本分支，会被误判成"没有新消息"、故障永远不告警。
     if [ "$DRY" != "1" ]; then
-      echo "[$(now)] $(printf '%s' "${out:-POLL_CRASH:empty-or-invalid-output}" | head -c 200)" >> "$POLLLOG"
+      # An invalid batch can contain identifiers, tokens or message content.
+      if [[ "$out" == POLL_ERROR* ]]; then
+        echo "[$(now)] POLL_ERROR" >> "$POLLLOG"
+      else
+        echo "[$(now)] POLL_CRASH" >> "$POLLLOG"
+      fi
       trim_poll_log
     fi
     err_since=$(astate err_since)
@@ -343,7 +352,7 @@ else
       else
         # 原子写入 pending（只写 msgs，保持队列文件既有格式）
         tmp="$PENDING.tmp.$$"
-        printf '%s' "$out" | jq -c '{msgs}' > "$tmp"
+        printf '%s' "$out" | jq -c '{msgs: [.msgs[] | del(.context_token)]}' > "$tmp"
         mv "$tmp" "$PENDING"
         log "received $cnt messages"
         # Light the "typing..." indicator the moment the batch lands (owner

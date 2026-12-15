@@ -3,12 +3,12 @@
 
 Usage:
   ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
-  ilink.py status <qrcode>     # poll scan status once (JSON)
-  ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
-  ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
+  ilink.py login -             # read QR id on stdin, confirm and save token
+  ilink.py bind [seconds]      # one 10-min owner-binding window (verified scanner or one-time pairing code)
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
+  ilink.py read-batch          # read claimed Muse messages under the current ACL
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
-  ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
+  ilink.py send <to> <ctx> <text> [--key <id>]  # use @cached for ctx and - for stdin
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
   ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
@@ -37,7 +37,7 @@ Usage:
   unconfirmed window too. Legacy ledger entries without a status
   field (result 'ok') still count as sent. Every send attempt is also
   appended to send_audit.jsonl in the data dir (timestamp, direction,
-  recipient, client_id, result, error type — never message text or
+  recipient digest, client_id, result, error type — never message text or
   tokens). A retry under the same key with different text delivers at
   most the first text — the deduped retry never re-delivers.
 """
@@ -45,17 +45,22 @@ import base64
 import contextlib
 from datetime import datetime
 import functools
+import getpass
+import hashlib
 import inspect
 import io
 import json
 import os
 import random
+import secrets
+import stat
 import re
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -71,8 +76,8 @@ BRIDGE = os.environ.get(
     "ILINK_DATA_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
 )
-os.makedirs(BRIDGE, exist_ok=True)
-os.makedirs(os.path.join(BRIDGE, "media"), exist_ok=True)
+os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
+os.makedirs(os.path.join(BRIDGE, "media"), mode=0o700, exist_ok=True)
 SESSION_FILE = os.path.join(BRIDGE, "session.json")
 CONTACTS_FILE = os.path.join(BRIDGE, "contacts.json")  # from_user_id -> {context_token, updated_at}
 SEEN_FILE = os.path.join(BRIDGE, "seen_ids.json")  # delivered inbound message_ids (dedupe)
@@ -125,15 +130,35 @@ def _parse_aes_key(aes_key_b64: str) -> bytes:
     raise ValueError(f"bad aes_key length: {len(raw)}")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never relay a credential or signed URL to a redirect target."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _wechat_open(req, timeout):
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
+
+def _validate_media_url(url):
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if (parts.scheme != "https" or parts.port not in (None, 443)
+            or parts.username is not None or parts.password is not None
+            or not re.fullmatch(r"(?:[a-z0-9-]+[.])+cdn[.]weixin[.]qq[.]com", host)):
+        raise ValueError("untrusted media destination")
+
+
 def _http_get_range(url, start=0, timeout=60):
     """GET url, optionally resuming from byte offset `start`.
     Returns (status, data, total_len_or_None, complete_bool). IncompleteRead 被内部消化为 complete=False。"""
     from http.client import IncompleteRead
+    _validate_media_url(url)
     req_headers = {"User-Agent": "Mozilla/5.0"}
     if start:
         req_headers["Range"] = f"bytes={start}-"
     req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _wechat_open(req, timeout=timeout) as r:
         status = r.status
         total = None
         cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
@@ -150,13 +175,48 @@ def _http_get_range(url, start=0, timeout=60):
                     total = int(cl) + (start if status == 206 else 0)
                 except ValueError:
                     pass
+        offset = start if status == 206 else 0
+        if total is not None and total > MEDIA_MAX_BYTES:
+            return status, b"", total, False
+        # Bound reads even when a length is missing. Partial content can be
+        # shorter than requested without raising IncompleteRead.
         try:
-            data = r.read()
-            complete = True
+            data = r.read(max(0, MEDIA_MAX_BYTES - offset) + 1)
+            complete = total is None or offset + len(data) >= total
         except IncompleteRead as e:
             data = e.partial or b""
             complete = False
         return status, data, total, complete
+
+
+def _private_subdir(path):
+    """Require an actual directory directly inside the configured data root."""
+    path = os.path.abspath(path)
+    return (os.path.dirname(path) == os.path.abspath(BRIDGE)
+            and stat.S_ISDIR(os.lstat(path).st_mode)
+            and os.path.realpath(path) == os.path.join(
+                os.path.realpath(BRIDGE), os.path.basename(path)))
+
+
+def _worker_media_path(path, quoted=False):
+    """Old queues and quote caches may contain paths outside the bridge."""
+    if not isinstance(path, str) or ".." in path.split(os.sep):
+        return None
+    try:
+        path = os.path.abspath(path)
+        parent, name = os.path.split(path)
+        roots = [os.path.abspath(MEDIA_DIR)]
+        if quoted:
+            roots.append(os.path.abspath(os.path.join(BRIDGE, "outbox")))
+        if (parent not in roots or not _private_subdir(parent) or name.startswith(".")
+                or ":" in name or any(ord(c) < 32 for c in name)):
+            return None
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def download_media_item(item: dict, item_type: int):
@@ -194,8 +254,11 @@ def download_media_item(item: dict, item_type: int):
     for attempt in range(4):
         try:
             status, chunk, total, complete = _http_get_range(url, start=len(ciphertext), timeout=60)
+        except ValueError:
+            print("MEDIA_ERROR:invalid destination", file=sys.stderr, flush=True)
+            return None
         except Exception as e:
-            last_err = f"{type(e).__name__}:{str(e)[:100]}"
+            last_err = type(e).__name__
             time.sleep(2 * (attempt + 1))
             continue
         if total is not None and total > MEDIA_MAX_BYTES:
@@ -233,12 +296,14 @@ def download_media_item(item: dict, item_type: int):
     if item_type == 4:
         fname = sub.get("file_name") or ""
         if "." in fname:
-            ext = fname.rsplit(".", 1)[-1][:8]
-    os.makedirs(MEDIA_DIR, exist_ok=True)
+            suffix = fname.rsplit(".", 1)[-1]
+            if re.fullmatch(r"[a-zA-Z0-9]{1,8}", suffix):
+                ext = suffix
+    os.makedirs(MEDIA_DIR, mode=0o700, exist_ok=True)
+    if not _private_subdir(MEDIA_DIR):
+        raise PermissionError("invalid media directory")
     path = os.path.join(MEDIA_DIR, f"{int(time.time())}_{random.randint(0, 0xFFFFFF):06x}.{ext}")
-    with open(path, "wb") as f:
-        f.write(plaintext)
-    os.chmod(path, 0o600)
+    _atomic_write(path, lambda f: f.write(plaintext), binary=True)
     return path
 
 
@@ -274,6 +339,9 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
     cutoff = now - max_age_days * 86400
     ref_paths, ref_names = _quote_referenced_media_paths()
     try:
+        if not _private_subdir(MEDIA_DIR):
+            print("PRUNE_FAILED: invalid media directory")
+            return 1
         names = os.listdir(MEDIA_DIR)
     except FileNotFoundError:
         print("PRUNE_OK deleted=0 freed=0 skipped=0")
@@ -390,26 +458,11 @@ def _fetch_latest_release():
         return None
 
 
-def _update_notify_text(tag, rel):
-    """Notification text for a new release: version, a short excerpt of
-    the release notes (mechanical truncation to 800 chars, not a
-    curated summary), the release page link, and the install/postpone
-    question."""
-    body = (rel.get("body") or "").strip()
-    excerpt = body[:800]
-    if len(body) > 800:
-        excerpt += "……"
-    lines = [f"微信桥有新版了：{tag}（当前 {VERSION}）。"]
-    if excerpt:
-        lines.append(f"【更新内容】{excerpt}")
-    else:
-        lines.append("【更新内容】（本次无更新说明）")
-    url = rel.get("html_url") or (
-        "https://github.com/gfydfhcf/wechat-ilink-muse-bridge"
-        f"/releases/tag/{tag}")
-    lines.append(f"详情：{url}")
-    lines.append("回「安装更新」我就在后台装好告诉你，回「暂时别了」就先不装。")
-    return "\n".join(lines)
+def _update_notify_text(tag):
+    # Only a validated version and a fixed link, never remote instructions.
+    return (f"上游发布了 {tag}（本地基线 {VERSION}）。本消息仅作提醒。"
+            "请先审查改动，再从自己的 Fork 部署。\n"
+            f"https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases/tag/{tag}")
 
 
 def _load_version_notify():
@@ -426,25 +479,33 @@ def _load_version_notify():
         return {}
 
 
-def _atomic_write(path, writer, mode=0o600):
-    """Atomically replace path with writer(f) output.
+def _atomic_write(path, writer, mode=0o600, *, binary=False):
+    """Create private from the first byte, replace atomically in the same dir."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".ilink-")
+    try:
+        with os.fdopen(fd, "wb" if binary else "w") as f:
+            writer(f)
+        if mode not in (None, 0o600):
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
 
-    The tmp name carries pid + thread id: two writers used to share
-    one fixed "<target>.tmp" name, so one's half-written tmp could be
-    renamed over the other's finished write, or vanish under it and
-    break os.replace with FileNotFoundError. Pid alone is not enough
-    — threads of one process share a pid and still collide (caught by
-    the concurrent-write regression test). With a unique tmp name
-    each replace is still atomic, and the worst case degrades to
-    last-writer-wins (acceptable for these state files) instead of a
-    torn or missing file. mode=None skips chmod (for files that
-    deliberately keep the default mode)."""
-    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
-    with open(tmp, "w") as f:
-        writer(f)
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+
+def _private_append(path):
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("not a private regular file")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _json_file_readable(path):
@@ -498,11 +559,31 @@ def _clear_subscribe_ask():
         pass
 
 
+def _require_owner(recipient):
+    if not isinstance(recipient, str) or recipient not in load_owner_ids():
+        raise PermissionError("RECIPIENT_NOT_ALLOWED")
+
+
+def _owner_only(func):
+    """Reject before opening a file, creating a send intent or doing any I/O to WeChat."""
+    @functools.wraps(func)
+    def checked(*args, **kwargs):
+        recipient = args[0] if args else kwargs.get("to_user_id", kwargs.get("owner_id"))
+        try:
+            _require_owner(recipient)
+        except PermissionError:
+            print("RECIPIENT_NOT_ALLOWED")
+            return 1
+        return func(*args, **kwargs)
+    return checked
+
+
+@_owner_only
 def cmd_subscribe(owner_id):
     """Opt an owner into release reminders. Idempotent, and clears any
     pending subscribe question (the decision has been made)."""
     state = _load_version_notify()
-    subscribed = state.get("subscribed") or []
+    subscribed = _active_subscribers(state)
     if owner_id not in subscribed:
         subscribed.append(owner_id)
     state["subscribed"] = subscribed
@@ -530,15 +611,13 @@ def cmd_version_check(notify=False):
     VERSION_CHECK_FAILED. With --notify and an update available, sends
     one proactive notification to each SUBSCRIBED owner who has a
     cached context_token and was not already notified for this tag.
-    Unsubscribed owners are never notified. A failed send is not
-    recorded, so the next check retries it (an offline bot's notice is
-    deferred, not lost). With --notify, the message also carries a
-    release-notes excerpt and the install question, and a successful
-    send writes an update_offer marker (tag, owners, time) that the
-    worker uses to recognize an affirmative reply as 'install it'."""
+    No remote installation or update prompt is supported."""
+    if notify and not _active_subscribers(_load_version_notify()):
+        print("NO_SUBSCRIBERS")
+        return 0
     rel = _fetch_latest_release()
-    tag = (rel or {}).get("tag_name")
-    if not tag:
+    tag = rel.get("tag_name") if isinstance(rel, dict) else None
+    if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]{1,8}(?:[.][0-9]{1,8}){1,2}", tag):
         print("VERSION_CHECK_FAILED")
         return 1
     if _compare_versions(VERSION, tag) >= 0:
@@ -553,6 +632,14 @@ def cmd_version_check(notify=False):
 VERSION_NOTIFY_LOCK_FILE = os.path.join(BRIDGE, "version_notify.lock")
 
 
+def _active_subscribers(state):
+    allowed = load_owner_ids()
+    ids = state.get("subscribed")
+    if not isinstance(ids, list):
+        return []
+    return [o for o in ids if isinstance(o, str) and o in allowed]
+
+
 def _do_version_notify(tag, rel):
     """Send one proactive update notice to each subscribed owner not
     yet notified for this tag. Callers must hold the version-notify
@@ -560,8 +647,11 @@ def _do_version_notify(tag, rel):
     load → send → save sequence is only once-per-owner-per-tag when
     two concurrent runs cannot both observe the same pending set."""
     state = _load_version_notify()
-    subscribed = state.get("subscribed") or []
+    subscribed = _active_subscribers(state)
     notified = state.get("notified") or {}
+    if not isinstance(notified, dict):
+        print("VERSION_CHECK_FAILED")
+        return 1
     if not subscribed:
         print("NO_SUBSCRIBERS")
         return 0  # nobody to notify: quiet success, not a cron failure
@@ -576,22 +666,18 @@ def _do_version_notify(tag, rel):
         return 1
     sent_any = False
     last_code = 0
-    sent_owners = []
-    text = _update_notify_text(tag, rel)
+    text = _update_notify_text(tag)
     for owner in reachable:
         code = cmd_proactive(owner, text)
         if code == 0:
             notified[owner] = tag
             sent_any = True
-            sent_owners.append(owner)
         else:
             last_code = code
     state["subscribed"] = subscribed
     state["notified"] = notified
     state["checked_at"] = int(time.time())
     _save_version_notify(state)
-    if sent_any:
-        _write_update_offer(tag, sent_owners)
     if not sent_any:
         return last_code or 1
     return 0
@@ -620,95 +706,11 @@ def _version_notify_locked(tag, rel):
                 os.close(fd)
 
 
-UPDATE_OFFER_FILE = os.path.join(BRIDGE, "update_offer.json")
-UPDATE_OFFER_TTL = 86400
-
-
-def _write_update_offer(tag, owners):
-    """Record that these owners were offered this tag, so the worker
-    can recognize a fresh affirmative reply as 'install it'.
-    Best-effort: a failed write just means no recognition window."""
-    try:
-        _save_json_atomic(UPDATE_OFFER_FILE,
-                          {"tag": tag, "owners": list(owners),
-                           "offered_at": int(time.time())})
-    except Exception:
-        pass
-
-
-def _clear_update_offer():
-    try:
-        os.remove(UPDATE_OFFER_FILE)
-    except OSError:
-        pass
-
-
-# --- Self-update --------------------------------------------------------------
-# update-to installs a RELEASE tag (never main, never an arbitrary URL):
-# ilink.py always; hook scripts when --hook-dir names the deployed hook
-# directory and the release changed them; AGENTS.md is NEVER applied
-# automatically — a changed contract is downloaded to
-# BRIDGE/AGENTS.md.new for manual sync, and the post-update message must
-# say so (see the worker contract in AGENTS.md). Two phases: download +
-# verify everything first, then swap everything (backups kept as
-# .bak-<tag>). Any verification failure replaces nothing. State files
-# (session, owner, contacts, ledgers, caches) are never touched.
-# A deployment's local BRIDGE override is preserved across the swap
-# (the release file always carries the repo default); see
-# _preserve_bridge.
-UPDATE_RAW_BASE = ("https://raw.githubusercontent.com/gfydfhcf/"
-                   "wechat-ilink-muse-bridge")
-UPDATE_COMPARE_URL = ("https://api.github.com/repos/gfydfhcf/"
-                      "wechat-ilink-muse-bridge/compare")
-UPDATE_RELEASE_URL = ("https://api.github.com/repos/gfydfhcf/"
-                      "wechat-ilink-muse-bridge/releases/tags")
-
-
-def _release_ilink_sha256(head):
-    """Return the ilink.py sha256 published in the release notes for
-    <head>, or None when the notes carry none. The notes are the only
-    channel: the compare API lists changed files but no hashes. Only
-    a line like 'ilink.py sha256: <64 hex>' counts; anything else
-    means 'no hash published' (warn, don't fail)."""
-    rel = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
-    body = (rel or {}).get("body") or ""
-    m = re.search(r"ilink\.py\s+sha256:\s*([0-9a-fA-F]{64})", body)
-    if m:
-        return m.group(1).lower()
-    return None
 HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh")
 # Watchdog default: the hook runs every ~5s, so a heartbeat older than
 # 30 minutes means ~360 missed runs — a near-zero false-positive
 # signal, checked by a 15-minute cron.
 WATCHDOG_MAX_AGE_MINS = 30
-
-
-def _github_get_json(url):
-    """GET a GitHub URL and parse JSON, or None on any failure."""
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
-    except Exception:
-        return None
-
-
-def _github_get_text(url):
-    """GET a URL as text, or None on any failure."""
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.read().decode("utf-8")
-    except Exception:
-        return None
-
-
-def _extract_version(source):
-    """VERSION = "..." from ilink.py source, or None."""
-    m = re.search(r"^VERSION\s*=\s*\"([^\"]+)\"", source, re.MULTILINE)
-    return m.group(1) if m else None
 
 
 def _verify_python_source(source):
@@ -745,239 +747,9 @@ def _verify_shell_source(source):
     return None
 
 
-def _bridge_block(source):
-    """Top-level BRIDGE assignment in <source> as (start, end, text),
-    start/end 1-based line numbers (end exclusive), or None when the
-    source has no such assignment or does not parse. Found with ast
-    so both the single-line production override and the repo's
-    multi-line default are extracted exactly."""
-    import ast
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return None
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "BRIDGE":
-                    lines = source.splitlines(keepends=True)
-                    start = node.lineno
-                    end = (node.end_lineno or node.lineno) + 1
-                    return (start, end,
-                            "".join(lines[start - 1:end - 1]))
-    return None
-
-
-def _preserve_bridge(old_source, new_source):
-    """Return (content, preserved): <new_source> with its BRIDGE
-    assignment replaced by the old file's, when the old file carries
-    a BRIDGE assignment that differs from the new file's. A missing
-    or unparseable BRIDGE in either file, or identical blocks, means
-    'nothing to preserve' — the new file installs as-is. This keeps
-    a deployment's local BRIDGE override (e.g. a production path
-    that differs from the repo default) across updates; without it
-    update-to would silently install the repo default and the bridge
-    would look for its session in the wrong directory. A deployment
-    that never customized BRIDGE is unaffected. (If the repo itself
-    ever changes its BRIDGE default, a deployment keeps its old
-    value until the operator edits it — still a working BRIDGE.)"""
-    old = _bridge_block(old_source)
-    new = _bridge_block(new_source)
-    if old is None or new is None:
-        return new_source, False
-    if old[2] == new[2]:
-        return new_source, False
-    old_text = old[2]
-    if not old_text.endswith("\n"):
-        old_text += "\n"
-    lines = new_source.splitlines(keepends=True)
-    start, end = new[0], new[1]
-    return ("".join(lines[:start - 1]) + old_text
-            + "".join(lines[end - 1:])), True
-
-
 def _copy_file(src, dst):
     with open(src, "rb") as f_in, open(dst, "wb") as f_out:
         f_out.write(f_in.read())
-
-
-def cmd_update_to(tag, hook_dir=None, script_path=None):
-    """Install release <tag>. Prints UPDATE_OK:<tag> plus per-file
-    lines, or UPDATE_FAILED:<reason> (with ROLLED_BACK when a post-swap
-    failure restored the backups). UP_TO_DATE when already on the tag;
-    refuses older tags (never downgrade) and tags with '/' or '..'.
-    script_path defaults to the running script file (tests pass a temp
-    path so the repo file is never touched)."""
-    tag = (tag or "").strip()
-    if not tag or "/" in tag or ".." in tag:
-        print("UPDATE_FAILED:bad_tag")
-        return 1
-    cmp = _compare_versions(VERSION, tag)
-    if cmp >= 0:
-        if cmp == 0:
-            print("UP_TO_DATE")
-            return 0
-        print("UPDATE_FAILED:not_newer")
-        return 1
-    if script_path is None:
-        script_path = os.path.abspath(__file__)
-    head = tag if tag[:1] in ("v", "V") else "v" + tag
-    base = VERSION if VERSION[:1] in ("v", "V") else "v" + VERSION
-    compare = _github_get_json(f"{UPDATE_COMPARE_URL}/{base}...{head}")
-    changed = set()
-    compare_ok = False
-    if isinstance(compare, dict) and isinstance(compare.get("files"), list):
-        compare_ok = True
-        for f in compare["files"]:
-            name = f.get("filename")
-            if name:
-                changed.add(name)
-    # Phase 1: download + verify everything.
-    plan = []  # (kind, target_path, content)
-    src = _github_get_text(f"{UPDATE_RAW_BASE}/{head}/ilink.py")
-    if src is None:
-        print("UPDATE_FAILED:download")
-        return 1
-    err = _verify_python_source(src)
-    if err:
-        print(f"UPDATE_FAILED:verify:ilink.py:{err[:200]}")
-        return 1
-    file_version = _extract_version(src)
-    if file_version is None or _compare_versions(file_version, tag) != 0:
-        # Also enforces release discipline: a tag whose ilink.py was
-        # not bumped to the tag refuses to install.
-        print("UPDATE_FAILED:verify:version_mismatch")
-        return 1
-    published_hash = _release_ilink_sha256(head)
-    if published_hash:
-        import hashlib
-        actual_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
-        if actual_hash != published_hash:
-            print("UPDATE_FAILED:verify:hash_mismatch")
-            return 1
-    else:
-        # Optional check by design: releases that do not publish a
-        # hash install as before, but loudly, so a missing hash can
-        # never pass silently.
-        print(f"WARNING: no ilink.py sha256 in release notes for "
-              f"{head}; installing without hash check",
-              file=sys.stderr, flush=True)
-    # Preserve a deployment's local BRIDGE override (see
-    # _preserve_bridge): the release file always carries the repo
-    # default, and installing it verbatim would move the bridge's
-    # data directory. The hash above was checked on the pristine
-    # download, so re-verify the spliced source before planning it.
-    preserved_bridge = False
-    try:
-        with open(script_path) as f:
-            old_src = f.read()
-    except OSError:
-        old_src = None
-    if old_src is not None:
-        src, preserved_bridge = _preserve_bridge(old_src, src)
-        if preserved_bridge:
-            err = _verify_python_source(src)
-            if err:
-                print(f"UPDATE_FAILED:verify:ilink.py:{err[:200]}")
-                return 1
-    plan.append(("ilink.py", script_path, src))
-    script_lines = []
-    if hook_dir and not compare_ok:
-        script_lines.append("SKIPPED:hook-scripts:compare-unavailable")
-    elif hook_dir:
-        for name in HOOK_SCRIPT_FILES:
-            target = os.path.join(hook_dir, name)
-            repo_path = f"examples/muse-hook/{name}"
-            if repo_path not in changed:
-                script_lines.append(f"SKIPPED:{name}:unchanged")
-                continue
-            if not os.path.isfile(target):
-                script_lines.append(f"SKIPPED:{name}:missing")
-                continue
-            content = _github_get_text(
-                f"{UPDATE_RAW_BASE}/{head}/{repo_path}")
-            if content is None:
-                print("UPDATE_FAILED:download")
-                return 1
-            err = _verify_shell_source(content)
-            if err:
-                print(f"UPDATE_FAILED:verify:{name}:{err[:200]}")
-                return 1
-            plan.append((name, target, content))
-    elif compare_ok and any(f"examples/muse-hook/{n}" in changed
-                            for n in HOOK_SCRIPT_FILES):
-        script_lines.append("SKIPPED:hook-scripts:no-hook-dir")
-    contract_line = None
-    if compare_ok and "AGENTS.md" in changed:
-        content = _github_get_text(f"{UPDATE_RAW_BASE}/{head}/AGENTS.md")
-        if content:
-            plan.append(("AGENTS.md.new",
-                         os.path.join(BRIDGE, "AGENTS.md.new"), content))
-            contract_line = "CONTRACT:AGENTS.md.new"
-        else:
-            # Loud but non-fatal: the contract changed but its new
-            # text could not be fetched (a transient failure must not
-            # block an otherwise good update), yet the worker must
-            # not walk away believing the contract is unchanged.
-            print("WARNING: AGENTS.md changed in this release but its "
-                  "download failed; contract NOT updated — sync "
-                  "AGENTS.md manually", file=sys.stderr, flush=True)
-            contract_line = "CONTRACT:AGENTS.md:download-failed"
-    # Phase 2: backup + atomic swap, then re-verify from disk.
-    backed = []  # (target, backup_path or None)
-    try:
-        for kind, target, content in plan:
-            backup = None
-            if os.path.exists(target):
-                backup = target + f".bak-{head}"
-                _copy_file(target, backup)
-            backed.append((target, backup))
-            tmp = target + f".tmp-update-{os.getpid()}"
-            try:
-                mode = os.stat(target).st_mode & 0o777
-            except OSError:
-                mode = 0o644
-            with open(tmp, "w") as f:
-                f.write(content)
-            os.chmod(tmp, mode)
-            os.replace(tmp, target)
-        with open(script_path) as f:
-            err = _verify_python_source(f.read())
-        if err:
-            raise RuntimeError(f"post-verify ilink.py: {err}")
-        for kind, target, content in plan:
-            if kind in HOOK_SCRIPT_FILES:
-                with open(target) as f:
-                    err = _verify_shell_source(f.read())
-                if err:
-                    raise RuntimeError(f"post-verify {kind}: {err}")
-    except Exception as e:
-        for target, backup in backed:
-            try:
-                if backup:
-                    os.replace(backup, target)
-                else:
-                    os.remove(target)
-            except OSError:
-                pass
-        print(f"UPDATE_FAILED:swap:{e}")
-        print("ROLLED_BACK")
-        return 1
-    _clear_update_offer()
-    print(f"UPDATE_OK:{head}")
-    for kind, target, content in plan:
-        if kind == "AGENTS.md.new":
-            continue
-        print(f"UPDATED:{kind}")
-    if preserved_bridge:
-        print("PRESERVED:BRIDGE")
-    for line in script_lines:
-        print(line)
-    if contract_line:
-        print(contract_line)
-    if not compare_ok:
-        print("COMPARE:unavailable")
-    return 0
 
 
 def load_contacts():
@@ -997,7 +769,7 @@ def load_contacts():
 
 
 def save_contacts(c):
-    os.makedirs(BRIDGE, exist_ok=True)
+    os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
     _atomic_write(CONTACTS_FILE, lambda f: json.dump(c, f))
 
 
@@ -1163,7 +935,7 @@ def save_seen(ids, keep=SEEN_CAP):
     own early ids before the cursor is even written, or a failed
     cursor write followed by a redelivery would slip past the filter
     and duplicate replies."""
-    os.makedirs(BRIDGE, exist_ok=True)
+    os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
     _atomic_write(SEEN_FILE, lambda f: json.dump(ids[-keep:], f))
 
 
@@ -1216,10 +988,13 @@ def load_owner_ids():
             data = json.load(f)
     except Exception:
         return set()
-    ids = list(data.get("owner_ids") or [])
-    if data.get("owner_id"):
-        ids.append(data["owner_id"])
-    return {str(i) for i in ids if i}
+    if not isinstance(data, dict):
+        return set()
+    # An explicit list is authoritative. Never re-add a revoked primary.
+    ids = data.get("owner_ids", [data.get("owner_id")])
+    if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
+        return set()
+    return set(ids)
 
 
 def note_unknown_sender(from_id):
@@ -1251,14 +1026,8 @@ def note_unknown_sender(from_id):
 
 
 # --- First-owner binding ----------------------------------------------------
-# Binding is a dedicated setup command, NOT part of normal polling: regular
-# poll stays deny-by-default forever. After QR login the deployer runs
-# `ilink.py bind`, which opens ONE bounded window (default 600s). The first
-# account to message the bot inside that window becomes the owner and gets
-# the four-part welcome below. If the window lapses, bind exits with
-# BIND_TIMEOUT (exit 3) so the deploying agent can remind the human and run
-# bind again — an unattended, indefinitely open "first come wins" mode
-# would let a stranger seize a bridge whose owner file was lost.
+# Only the scanner can bind. When the protocol omits the scanner ID,
+# prove control of the deployment console using a short-lived random code.
 BIND_DEFAULT_SECONDS = 600
 WELCOME_MESSAGES = [
     "欢迎使用 WeChat iLink Muse Bridge！",
@@ -1390,7 +1159,7 @@ def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
             if attempt == 1:
                 time.sleep(1)
                 continue
-            print(f"BIND_SEND_ERROR:{e}", file=sys.stderr, flush=True)
+            print(f"BIND_SEND_ERROR:{type(e).__name__}", file=sys.stderr, flush=True)
             return False, None
         outcome = _classify_send_response(data, require_message_id=True)
         if outcome == "ok":
@@ -1448,8 +1217,24 @@ def _deliver_pending_welcome(token):
     return 0
 
 
+def _pairing_match(message, scanner, code):
+    sender = message.get("from_user_id")
+    if not isinstance(sender, str) or not sender.strip() or not message.get("context_token"):
+        return False
+    if scanner:
+        return sender == scanner
+    items = message.get("item_list") or []
+    if (not isinstance(items, list) or len(items) != 1
+            or not isinstance(items[0], dict) or items[0].get("type") != 1):
+        return False
+    part = items[0].get("text_item")
+    text = part.get("text") if isinstance(part, dict) else None
+    return (isinstance(text, str) and text.isascii() and
+            secrets.compare_digest(text.strip(), code))
+
+
 def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
-    """Open one owner-binding window and wait for the first message.
+    """Open one owner-binding window and verify the sender before saving any claim.
 
     Exit codes: 0 bound (or already bound), 1 error / welcome pending,
     2 token expired, 3 window timed out (remind the human, run again),
@@ -1481,23 +1266,37 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
         if state:
             clear_bind_state()  # stale claim whose owner file is gone
 
-        wait_secs = max(0, int(wait_secs))
+        if os.path.lexists(_owner_path()):
+            print("BIND_BLOCKED: review empty or invalid owner.json")
+            return 1
+        scanner = s.get("ilink_user_id")
+        code = None if scanner else secrets.token_hex(6)
+        wait_secs = min(BIND_DEFAULT_SECONDS, max(0, int(wait_secs)))
+        if code:
+            # Interactive setup output only. Never persist the code in the queue.
+            print(f"BIND_CODE:{code}", flush=True)
         print(f"BIND_WAITING:{wait_secs}", flush=True)
-        deadline = time.time() + wait_secs
+        deadline = time.monotonic() + wait_secs
         buf = s.get("cursor", "")
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 data = api("POST", "ilink/bot/getupdates",
                            {"get_updates_buf": buf,
                             "base_info": {"channel_version": CHANNEL_VERSION}},
                            token=token, timeout=40)
             except Exception as e:
-                print(f"BIND_ERROR:{e}", file=sys.stderr, flush=True)
-                time.sleep(min(2, max(0, deadline - time.time())))
+                print(f"BIND_ERROR:{type(e).__name__}", file=sys.stderr, flush=True)
+                time.sleep(min(2, max(0, deadline - time.monotonic())))
                 continue
-            if data.get("code") == -14:
+            if time.monotonic() >= deadline:
+                break
+            errors = [data.get(k, 0) for k in ("code", "ret", "errcode")]
+            if -14 in errors:
                 print("TOKEN_EXPIRED")
                 return 2
+            if any(errors):
+                print("BIND_ERROR:server_rejected")
+                return 1
             new_buf = data.get("get_updates_buf") or buf
             fresh, new_ids = filter_seen(data.get("msgs") or [])
             winner = None
@@ -1506,16 +1305,12 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
                 if m.get("message_type") != 1:
                     continue
                 sender = m.get("from_user_id")
-                if not sender:
-                    continue
-                if winner is None:
+                if winner is None and _pairing_match(m, scanner, code):
                     winner = sender
-                    winner_ctx = m.get("context_token")
-                elif sender == winner:
+                    winner_ctx = m["context_token"]
+                elif winner is not None and sender == winner:
                     winner_ctx = m.get("context_token") or winner_ctx
-                else:
-                    # Same batch, different sender: too late — the first
-                    # sender wins; this one joins the approval queue.
+                elif scanner and isinstance(sender, str) and sender and sender != scanner:
                     note_unknown_sender(sender)
             if winner is None:
                 # Nothing claimable in this batch: commit it and keep
@@ -1529,6 +1324,8 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
                 continue
             # Claim first, welcome second: once owner.json exists the
             # window is closed to everyone else, whatever happens next.
+            if time.monotonic() >= deadline:
+                break
             save_owner(winner)
             if winner_ctx and _json_file_readable(CONTACTS_FILE):
                 # A corrupt contacts file is left alone (the winner's
@@ -1571,10 +1368,17 @@ def headers(token=None):
 
 
 def api(method, path, body=None, token=None, timeout=40):
+    # Re-read the ACL at the network boundary as well as at command entry.
+    if path == "ilink/bot/sendmessage":
+        _require_owner(body["msg"].get("to_user_id"))
+    elif path == "ilink/bot/getuploadurl":
+        _require_owner(body.get("to_user_id"))
+    elif path in ("ilink/bot/sendtyping", "ilink/bot/getconfig"):
+        _require_owner(body.get("ilink_user_id"))
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _wechat_open(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
@@ -1595,7 +1399,7 @@ def load_session():
 
 
 def save_session(s):
-    os.makedirs(BRIDGE, exist_ok=True)
+    os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
     _atomic_write(SESSION_FILE, lambda f: json.dump(s, f))
 
 
@@ -1614,9 +1418,8 @@ def _print_qrcode(data):
         m = re.search(r"data:image/(\w+)", header)
         ext = m.group(1) if m else "png"
         path = os.path.join(BRIDGE, f"qrcode.{ext}")
-        os.makedirs(BRIDGE, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(base64.b64decode(b64))
+        os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
+        _atomic_write(path, lambda f: f.write(base64.b64decode(b64)), binary=True)
         print(f"QR_IMAGE:{path}")
     elif img.startswith("http"):
         print(f"QR_URL:{img}")
@@ -1629,25 +1432,55 @@ def cmd_qrcode():
 
 
 def _save_login_session(st):
-    s = load_session()
-    s["bot_token"] = st["bot_token"]
-    s["baseurl"] = st.get("baseurl", "")
-    s["login_at"] = int(time.time())
-    save_session(s)
+    """Refuse to repurpose a data directory across different or unverifiable logins."""
+    old = load_session()
+    identity = {k: st.get(k) or "" for k in ("ilink_bot_id", "ilink_user_id")}
+    if (not isinstance(st.get("bot_token"), str) or not st["bot_token"].strip()
+            or any(not isinstance(v, str) or v != v.strip() for v in identity.values())):
+        print("LOGIN_FAILED:invalid_identity")
+        return 1
+    if old:
+        # Only a provably identical account can inherit cursor, contacts and ACL.
+        reusable = all(identity.values()) and all(old.get(k) == v for k, v in identity.items())
+    else:
+        existing = ("owner.json", "contacts.json", "seen_ids.json", "bind_state.json",
+                    "quote_cache.json", "send_ledger.json", "llm_history.json")
+        queued = ("ilink-pending.json", "ilink-processing.json", "ilink-commit-pending.json")
+        reusable = (not any(os.path.lexists(os.path.join(BRIDGE, f)) for f in existing)
+                    and not any(os.path.lexists(os.path.join(_hook_state_dir(), f)) for f in queued)
+                    and _json_file_readable(SESSION_FILE))
+    if not reusable:
+        print("LOGIN_FAILED:identity_change_use_fresh_data_and_hook_state_dirs")
+        return 1
+    _outbox_dir()
+    save_session({**old, **identity, "bot_token": st["bot_token"],
+                  "baseurl": st.get("baseurl", ""), "login_at": int(time.time())})
+    print("LOGIN_OK")
+    return 0
 
 
 def _follow_login_redirect(redirect):
     """Follow one server-driven login redirect. Returns the parsed JSON
     dict, or {} when the follow fails or yields nothing parseable.
-    Absolute URLs go direct; relative paths go through api()."""
+    Absolute URLs must stay on the login origin. Relative paths use api()."""
     try:
         if redirect.startswith("http"):
+            parts = urllib.parse.urlsplit(redirect)
+            if (parts.scheme, parts.netloc) != ("https", urllib.parse.urlsplit(BASE_URL).netloc):
+                return {}
             req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with _wechat_open(req, timeout=35) as resp:
                 return json.loads(resp.read().decode())
         return api("GET", redirect, timeout=35)
     except Exception:
         return {}
+
+
+def _read_login_secret(prompt):
+    """Avoid terminal echo while keeping piped setup input supported."""
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt).strip()
+    return sys.stdin.readline().strip()
 
 
 def cmd_login(qrcode, wait_secs=300):
@@ -1672,37 +1505,33 @@ def cmd_login(qrcode, wait_secs=300):
     verify_code = None
     while time.time() < deadline:
         try:
-            url = f"ilink/bot/get_qrcode_status?qrcode={qrcode}"
+            params = {"qrcode": qrcode}
             if verify_code:
-                url += f"&verify_code={verify_code}"
+                params["verify_code"] = verify_code
+                verify_code = None
+            url = "ilink/bot/get_qrcode_status?" + urllib.parse.urlencode(params)
             st = api("GET", url, timeout=35)
         except Exception as e:
-            print(f"STATUS_ERROR:{e}", flush=True)
+            print(f"STATUS_ERROR:{type(e).__name__}", flush=True)
             time.sleep(3)
             continue
         status = st.get("status")
         print(f"SCAN_STATUS:{status}", flush=True)
         if status == "confirmed":
-            _save_login_session(st)
-            print("LOGIN_OK")
-            return 0
+            return _save_login_session(st)
         if status == "binded" or st.get("binded_redirect"):
             if st.get("bot_token"):
-                _save_login_session(st)
-                print("LOGIN_OK")
-                return 0
+                return _save_login_session(st)
             print("LOGIN_FAILED:binded_no_token")
             return 1
         redirect = st.get("redirect") or st.get("redirect_url")
         if redirect:
-            print(f"LOGIN_REDIRECT:{redirect}", flush=True)
+            print("LOGIN_REDIRECT", flush=True)
             followed = _follow_login_redirect(redirect)
             if (isinstance(followed, dict)
                     and followed.get("status") == "confirmed"
                     and followed.get("bot_token")):
-                _save_login_session(followed)
-                print("LOGIN_OK")
-                return 0
+                return _save_login_session(followed)
             time.sleep(2)
             continue
         if (status in ("need_verify", "verify", "verify_code")
@@ -1713,7 +1542,7 @@ def cmd_login(qrcode, wait_secs=300):
                 try:
                     print("VERIFY_CODE_REQUIRED: type the code and press Enter",
                           flush=True)
-                    code = sys.stdin.readline().strip()
+                    code = _read_login_secret("Verification code: ")
                 except Exception:
                     code = ""
                 verify_code = code or None
@@ -1727,7 +1556,7 @@ def cmd_login(qrcode, wait_secs=300):
             try:
                 data = _fetch_qrcode()
             except Exception as e:
-                print(f"QR_REFRESH_ERROR:{e}", flush=True)
+                print(f"QR_REFRESH_ERROR:{type(e).__name__}", flush=True)
                 return 1
             qrcode = _print_qrcode(data)
             # L14: keep the ORIGINAL deadline — refreshing the QR
@@ -1806,7 +1635,7 @@ def cmd_poll():
                    {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
                    token=token, timeout=40)
     except Exception as e:
-        print(f"POLL_ERROR:{e}")
+        print(f"POLL_ERROR:{type(e).__name__}")
         return 1
     if data.get("code") == -14:
         return _report_token_status()
@@ -1902,7 +1731,7 @@ def cmd_poll():
                         entry["media_path"] = p
                         cache_media_path = p
                 except Exception as e:
-                    entry["media_error"] = str(e)[:100]
+                    entry["media_error"] = type(e).__name__
             elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO
                 if t == 4:
                     entry["file_name"] = (item.get("file_item") or {}).get("file_name", "")
@@ -1916,7 +1745,7 @@ def cmd_poll():
                     else:
                         entry["media_error"] = "download failed"
                 except Exception as e:
-                    entry["media_error"] = str(e)[:100]
+                    entry["media_error"] = type(e).__name__
             else:
                 # Unknown item type: never drop silently. The worker
                 # must at least see that something arrived; the id
@@ -1977,6 +1806,36 @@ def cmd_poll():
                                    "senders": sorted(set(filtered_senders))},
                       "commit": {"cursor": new_buf, "ids": new_ids}},
                      ensure_ascii=False))
+    return 0
+
+
+def cmd_read_batch():
+    """Filter again at worker handoff in case authorization changed in the queue."""
+    path = os.path.join(_hook_state_dir(), "ilink-processing.json")
+    try:
+        with open(path) as f:
+            batch = json.load(f)
+        items = batch.get("msgs") if isinstance(batch, dict) else None
+        if not isinstance(items, list) or not all(isinstance(m, dict) for m in items):
+            raise ValueError
+    except (OSError, ValueError):
+        print("BATCH_ERROR", file=sys.stderr)
+        return 1
+    allowed = load_owner_ids()
+    result = []
+    for item in items:
+        if isinstance(item.get("from_user_id"), str) and item["from_user_id"] in allowed:
+            item.pop("context_token", None)  # older queues may still have it
+            for field in ("media_path", "quoted_media_path"):
+                if field not in item:
+                    continue
+                safe = _worker_media_path(item.pop(field), quoted=field == "quoted_media_path")
+                if safe:
+                    item[field] = safe
+                elif field == "media_path":
+                    item["media_error"] = "unavailable attachment"
+            result.append(item)
+    print(json.dumps({"msgs": result}, ensure_ascii=False))
     return 0
 
 
@@ -2055,18 +1914,14 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
     failure must not change the outcome of the send itself."""
     try:
         entry = {"ts": int(time.time()), "direction": direction,
-                 "to": to_user_id, "client_id": client_id,
-                 "result": result, "attempt": attempt}
+                 "to": hashlib.sha256(str(to_user_id).encode()).hexdigest()[:16],
+                 "client_id": client_id, "result": result, "attempt": attempt}
         if error:
             entry["error"] = error
         if elapsed_ms is not None:
             entry["elapsed_ms"] = elapsed_ms
-        with open(SEND_AUDIT_FILE, "a") as f:
+        with _private_append(SEND_AUDIT_FILE) as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        try:
-            os.chmod(SEND_AUDIT_FILE, 0o600)
-        except Exception:
-            pass
         try:
             with open(SEND_AUDIT_FILE) as f:
                 lines = f.readlines()
@@ -2314,7 +2169,7 @@ def _keyed_send_locked(func):
             to_user_id = args[0] if args else None
             _audit_send(direction, to_user_id, None, "lock_error",
                         error=type(e).__name__)
-            print(f"LOCK_ERROR:{e}")
+            print(f"LOCK_ERROR:{type(e).__name__}")
             return 1
         try:
             return func(*args, **kwargs)
@@ -2424,6 +2279,7 @@ def _validate_send_text(text):
 
 
 @_keyed_send_locked
+@_owner_only
 def cmd_proactive(to_user_id, text, key=None):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。"""
     s = load_session()
@@ -2456,7 +2312,7 @@ def cmd_proactive(to_user_id, text, key=None):
             # now would use a client_id no retry could reuse.
             _audit_send("proactive", to_user_id, None, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_ERROR:{e}")
+            print(f"LEDGER_ERROR:{type(e).__name__}")
             return 1
         if already_sent:
             print("SEND_ALREADY_SENT")
@@ -2474,7 +2330,7 @@ def cmd_proactive(to_user_id, text, key=None):
     except Exception as e:
         _audit_send("proactive", to_user_id, client_id, "exception",
                     error=type(e).__name__, attempt=1)
-        print(f"SEND_ERROR:{e}")
+        print(f"SEND_ERROR:{type(e).__name__}")
         return 1
     retry = _proactive_needs_tokenless_retry(data, require_message_id=True)
     _audit_send("proactive", to_user_id, client_id,
@@ -2484,14 +2340,14 @@ def cmd_proactive(to_user_id, text, key=None):
         return _report_token_status()
     if retry:
         # context_token 可能过期，去掉 token 重试一次
-        print(f"RETRY_WITHOUT_TOKEN:{str(data.get('errmsg', ''))[:80]}", flush=True)
+        print("RETRY_WITHOUT_TOKEN", flush=True)
         try:
             t0 = time.time()
             data = _send_raw(to_user_id, None, text, token, client_id=client_id)
         except Exception as e:
             _audit_send("proactive", to_user_id, client_id, "exception",
                         error=type(e).__name__, attempt=2)
-            print(f"SEND_ERROR:{e}")
+            print(f"SEND_ERROR:{type(e).__name__}")
             return 1
         outcome2 = _classify_send_response(data, require_message_id=True)
         _audit_send("proactive", to_user_id, client_id,
@@ -2500,7 +2356,7 @@ def cmd_proactive(to_user_id, text, key=None):
         if outcome2 == "token_expired":
             return _report_token_status()
         if outcome2 != "ok":
-            print(f"PROACTIVE_FAILED:{str(data)[:200]}")
+            print("PROACTIVE_FAILED:application_error")
             return 1
     if key:
         try:
@@ -2512,7 +2368,7 @@ def cmd_proactive(to_user_id, text, key=None):
             # client_id, which the server dedupes — one delivery.
             _audit_send("proactive", to_user_id, client_id, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_WRITE_FAILED:{e}")
+            print(f"LEDGER_WRITE_FAILED:{type(e).__name__}")
             return 1
     if data.get("message_id"):
         # Confirmed success: the push is quotable from now on, even
@@ -2528,11 +2384,17 @@ def cmd_proactive(to_user_id, text, key=None):
 
 
 @_keyed_send_locked
+@_owner_only
 def cmd_send(to_user_id, context_token, text, key=None):
     """发送回复。网络层失败时用相同 client_id 最多重试一次；应用层明确失败不重试。
     key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
     否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
     同一 client_id，服务端去重兜底，崩溃窗口也不重复投递。"""
+    if context_token == "@cached":
+        context_token = (load_contacts().get(to_user_id) or {}).get("context_token")
+        if not context_token:
+            print("NO_CONTEXT_TOKEN")
+            return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2563,7 +2425,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             # now would use a client_id no retry could reuse.
             _audit_send("send", to_user_id, None, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_ERROR:{e}")
+            print(f"LEDGER_ERROR:{type(e).__name__}")
             return 1
         if already_sent:
             print("SEND_ALREADY_SENT")
@@ -2595,7 +2457,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             if attempt == 1:
                 time.sleep(5)
                 continue
-            print(f"SEND_ERROR:{e}")
+            print(f"SEND_ERROR:{type(e).__name__}")
             return 1
         outcome = _classify_send_response(data, require_message_id=True)
         _audit_send("send", to_user_id, client_id,
@@ -2604,7 +2466,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
         if outcome == "token_expired":
             return _report_token_status()
         if outcome != "ok":
-            print(f"SEND_FAILED:{str(data)[:200]}")
+            print("SEND_FAILED:application_error")
             return 1
         if key:
             try:
@@ -2616,7 +2478,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
                 # reuses the same client_id, which the server dedupes.
                 _audit_send("send", to_user_id, client_id, "ledger_error",
                             error=type(e).__name__, attempt=attempt)
-                print(f"LEDGER_WRITE_FAILED:{e}")
+                print(f"LEDGER_WRITE_FAILED:{type(e).__name__}")
                 return 1
         if data.get("message_id"):
             # Confirmed success: the reply is quotable from now on, even
@@ -2655,6 +2517,7 @@ def _typing_ticket(to_user_id, token, force=False):
     return ticket
 
 
+@_owner_only
 def cmd_typing(to_user_id, status_word):
     """显示/取消"正在输入"状态：status_word = start | stop。这是装饰性功能，
     失败绝不影响正常回复流程（调用方应忽略失败）。"""
@@ -2690,10 +2553,10 @@ def cmd_typing(to_user_id, status_word):
                         "base_info": {"channel_version": CHANNEL_VERSION}},
                        token=token, timeout=20)
             if data.get("ret", 0) != 0:
-                print(f"TYPING_FAILED:{str(data)[:200]}")
+                print("TYPING_FAILED:application_error")
                 return 1
     except Exception as e:
-        print(f"TYPING_ERROR:{e}")
+        print(f"TYPING_ERROR:{type(e).__name__}")
         return 1
     print("TYPING_OK")
     return 0
@@ -2733,7 +2596,6 @@ def _upload_media(to_user_id, data, media_type, token):
     协议要点（实测）：getuploadurl 的 aeskey 传 hex 字符串；消息里
     CDNMedia.aes_key 用 base64(hex 字符串)；CDN 上传响应头 x-encrypted-param
     即下载参数。"""
-    import hashlib
     from urllib.parse import quote
     key = os.urandom(16)
     aeskey_hex = key.hex()
@@ -2757,15 +2619,17 @@ def _upload_media(to_user_id, data, media_type, token):
     upload_param = r.get("upload_param")
     full_url = r.get("upload_full_url")
     if not upload_param and not full_url:
-        raise RuntimeError(f"getuploadurl no upload_param: {str(r)[:200]}")
+        raise RuntimeError("getuploadurl no upload_param")
     # Prefer a server-provided full upload URL when present; fall back
     # to the constructed CDN URL otherwise.
     url = full_url or (
         f"{CDN_BASE_URL}/upload?encrypted_query_param="
         f"{quote(upload_param, safe='')}&filekey={filekey}")
+    _validate_media_url(url)
     req = urllib.request.Request(url, data=ciphertext, method="POST",
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    _require_owner(to_user_id)
+    with _wechat_open(req, timeout=120) as resp:
         download_param = resp.headers.get("x-encrypted-param")
     if not download_param:
         raise RuntimeError("CDN upload: no x-encrypted-param header")
@@ -2803,9 +2667,64 @@ def _media_item(path, up, media_type, playtime_ms=0):
                                      "len": str(up["rawsize"])}}
 
 
+def _outbox_dir():
+    """Only flat, deliberately staged exports may leave the bridge."""
+    root = os.path.join(os.path.abspath(BRIDGE), "outbox")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    if not _private_subdir(root):
+        raise PermissionError("invalid outbox")
+    return root
+
+
+def _read_export(path):
+    """Pin the directory and file on Linux. Check size on the same open handle."""
+    try:
+        root = _outbox_dir()
+        filename = os.path.abspath(path)
+        name = os.path.basename(filename)
+        if (os.path.dirname(filename) != root or name.startswith(".") or ":" in name
+                or ".." in os.fspath(path).split(os.sep)
+                or any(ord(c) < 32 for c in name)):
+            raise PermissionError
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = os.open(name, flags | os.O_NOFOLLOW, dir_fd=directory)
+            finally:
+                os.close(directory)
+        else:
+            before = os.lstat(filename)
+            if not stat.S_ISREG(before.st_mode) or os.path.realpath(filename) != os.path.join(
+                    os.path.realpath(root), name):
+                raise PermissionError
+            fd = os.open(filename, flags)
+            if not os.path.samestat(before, os.fstat(fd)):
+                os.close(fd)
+                raise PermissionError
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PermissionError
+            if info.st_size <= MEDIA_MAX_BYTES:
+                data = f.read(MEDIA_MAX_BYTES + 1)
+                if len(data) <= MEDIA_MAX_BYTES:
+                    return data
+        print("MEDIA_TOO_LARGE")
+    except (OSError, ValueError):
+        print("MEDIA_READ_ERROR: use a regular file directly inside the private outbox")
+    return None
+
+
 @_keyed_send_locked
+@_owner_only
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
+    if context_token == "@cached":
+        context_token = (load_contacts().get(to_user_id) or {}).get("context_token")
+        if not context_token:
+            print("NO_CONTEXT_TOKEN")
+            return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2827,25 +2746,13 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
             # Intent not persisted: abort BEFORE any read or API call.
             _audit_send("media", to_user_id, None, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_ERROR:{e}")
+            print(f"LEDGER_ERROR:{type(e).__name__}")
             return 1
         if already_sent:
             print("SEND_ALREADY_SENT")
             return 0
-    try:
-        if os.path.getsize(path) > MEDIA_MAX_BYTES:
-            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
-                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
-                  f"into memory")
-            return 1
-    except OSError as e:
-        print(f"MEDIA_READ_ERROR:{e}")
-        return 1
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except Exception as e:
-        print(f"MEDIA_READ_ERROR:{e}")
+    data = _read_export(path)
+    if data is None:
         return 1
     if not key:
         client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
@@ -2858,7 +2765,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     except Exception as e:
         _audit_send("media", to_user_id, client_id, "exception",
                     error=type(e).__name__)
-        print(f"SEND_ERROR:{e}")
+        print(f"SEND_ERROR:{type(e).__name__}")
         return 1
     outcome = _classify_send_response(data_resp, require_message_id=True)
     _audit_send("media", to_user_id, client_id,
@@ -2867,7 +2774,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     if outcome == "token_expired":
         return _report_token_status()
     if outcome != "ok":
-        print(f"SEND_FAILED:{str(data_resp)[:200]}")
+        print("SEND_FAILED:application_error")
         return 1
     if key:
         try:
@@ -2879,7 +2786,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
             # client_id, which the server dedupes.
             _audit_send("media", to_user_id, client_id, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_WRITE_FAILED:{e}")
+            print(f"LEDGER_WRITE_FAILED:{type(e).__name__}")
             return 1
     if data_resp.get("message_id"):
         # Confirmed success: the media message is quotable from now on.
@@ -2896,6 +2803,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 
 
 @_keyed_send_locked
+@_owner_only
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
     s = load_session()
@@ -2919,7 +2827,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             # Intent not persisted: abort BEFORE any read or API call.
             _audit_send("media", to_user_id, None, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_ERROR:{e}")
+            print(f"LEDGER_ERROR:{type(e).__name__}")
             return 1
         if already_sent:
             print("SEND_ALREADY_SENT")
@@ -2931,18 +2839,10 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         return 1
     if not key:
         client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
-    try:
-        if os.path.getsize(path) > MEDIA_MAX_BYTES:
-            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
-                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
-                  f"into memory")
-            return 1
-    except OSError as e:
-        print(f"MEDIA_READ_ERROR:{e}")
+    data = _read_export(path)
+    if data is None:
         return 1
     try:
-        with open(path, "rb") as f:
-            data = f.read()
         up = _upload_media(to_user_id, data, media_type, token)
         item = _media_item(path, up, media_type, playtime_ms)
         t0 = time.time()
@@ -2950,7 +2850,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     except Exception as e:
         _audit_send("media", to_user_id, client_id, "exception",
                     error=type(e).__name__, attempt=1)
-        print(f"SEND_ERROR:{e}")
+        print(f"SEND_ERROR:{type(e).__name__}")
         return 1
     outcome = _classify_send_response(data_resp, require_message_id=True)
     _audit_send("media", to_user_id, client_id,
@@ -2966,7 +2866,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         except Exception as e:
             _audit_send("media", to_user_id, client_id, "exception",
                         error=type(e).__name__, attempt=2)
-            print(f"SEND_ERROR:{e}")
+            print(f"SEND_ERROR:{type(e).__name__}")
             return 1
         outcome = _classify_send_response(data_resp, require_message_id=True)
         _audit_send("media", to_user_id, client_id,
@@ -2975,7 +2875,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         if outcome == "token_expired":
             return _report_token_status()
         if outcome != "ok":
-            print(f"PROACTIVE_FAILED:{str(data_resp)[:200]}")
+            print("PROACTIVE_FAILED:application_error")
             return 1
     if key:
         try:
@@ -2987,7 +2887,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             # client_id, which the server dedupes.
             _audit_send("media", to_user_id, client_id, "ledger_error",
                         error=type(e).__name__)
-            print(f"LEDGER_WRITE_FAILED:{e}")
+            print(f"LEDGER_WRITE_FAILED:{type(e).__name__}")
             return 1
     if data_resp.get("message_id"):
         # Confirmed success: the media message is quotable from now on.
@@ -3107,6 +3007,8 @@ def cmd_health(offline=False):
 
     # Live probe: getconfig for a typing ticket — no side effects, does not
     # touch the message cursor.
+    if not isinstance(owner, str) or owner not in load_owner_ids():
+        owner = None
     if token and not offline:
         ctx = (load_contacts().get(owner) or {}).get("context_token") if owner else None
         if not ctx:
@@ -3122,7 +3024,7 @@ def cmd_health(offline=False):
                 elif data.get("code") == -14:
                     problems.append("token expired (getconfig code -14), re-scan needed")
                 else:
-                    warnings.append(f"probe result unclear: {str(data)[:80]}")
+                    warnings.append("probe result unclear: application_error")
             except Exception as e:
                 warnings.append(f"probe failed (network?): {type(e).__name__}")
     elif token:
@@ -3203,7 +3105,8 @@ def cmd_health(offline=False):
                         f.read().decode("utf-8", "replace").splitlines()
                         if ln.strip()]
             if tail:
-                lines.append(f"poll: last error {tail[-1][:90]}")
+                marker = re.search(r"\b(?:POLL_ERROR|POLL_CRASH|COMMIT_FAILED|COMMIT_RETRY_FAILED|PENDING_CORRUPT)\b", tail[-1])
+                lines.append("poll: last error " + (marker.group() if marker else "recorded"))
         except Exception:
             pass
 
@@ -3256,13 +3159,16 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
 
     # -- target: explicit --to wins, else the primary owner.
     target = to_user_id
+    if target and target not in load_owner_ids():
+        print("SMOKE_FAILED: RECIPIENT_NOT_ALLOWED")
+        return 1
     if not target:
         try:
             with open(os.path.join(BRIDGE, "owner.json")) as f:
                 target = json.load(f).get("owner_id")
         except Exception:
             target = None
-        if not target:
+        if not isinstance(target, str) or target not in load_owner_ids():
             owners = load_owner_ids()
             target = sorted(owners)[0] if owners else None
 
@@ -3295,7 +3201,7 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
                 elif data.get("code") == -14:
                     _check("login", "FAIL", "token expired (getconfig code -14)")
                 else:
-                    _check("login", "FAIL", f"probe unclear: {str(data)[:80]}")
+                    _check("login", "FAIL", "probe unclear: application_error")
 
     # -- receive: local readiness of the inbound path (dirs writable,
     # session parses). The live poll loop is exercised by the hook
@@ -3338,12 +3244,12 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
     else:
         code, detail = _run_leg(cmd_proactive, target, _SMOKE_TEXT)
         if code == 0:
-            _check("send", "PASS", f"PROACTIVE_OK to {target}")
+            _check("send", "PASS", "PROACTIVE_OK")
         else:
             _check("send", "FAIL", detail)
         tmp_path = None
         try:
-            fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="ilink-smoke-")
+            fd, tmp_path = tempfile.mkstemp(dir=_outbox_dir(), suffix=".png", prefix="ilink-smoke-")
             with os.fdopen(fd, "wb") as f:
                 f.write(base64.b64decode(_SMOKE_PNG_B64))
             code, detail = _run_leg(cmd_proactive_media, target, tmp_path, 2)
@@ -3474,13 +3380,9 @@ def cmd_rotate_chatlog():
         return 0
     try:
         for month, mls in sorted(archived.items()):
-            with open(os.path.join(BRIDGE, f"chatlog-{month}.md"),
-                      "a") as f:
+            with _private_append(os.path.join(BRIDGE, f"chatlog-{month}.md")) as f:
                 f.writelines(mls)
-        tmp = path + ".tmp-rotate"
-        with open(tmp, "w") as f:
-            f.writelines(keep)
-        os.replace(tmp, path)
+        _atomic_write(path, lambda f: f.writelines(keep))
     except OSError as e:
         print(f"ROTATE_FAILED:{type(e).__name__}")
         return 1
@@ -3644,6 +3546,9 @@ def cmd_stats():
     except Exception:
         out.append("quote cache: unreadable")
     try:
+        if not _private_subdir(MEDIA_DIR):
+            print("PRUNE_FAILED: invalid media directory")
+            return 1
         names = os.listdir(MEDIA_DIR)
         total = 0
         for name in names:
@@ -3773,7 +3678,11 @@ def main(argv):
                 return 2
         else:
             wait = 300
-        return cmd_login(argv[2], wait)
+        qr = _read_login_secret("QR_CODE: ") if argv[2] == "-" else argv[2]
+        if not qr:
+            print("LOGIN_FAILED:missing_qrcode")
+            return 1
+        return cmd_login(qr, wait)
     if cmd == "bind":
         if len(argv) > 2:
             secs = _int_arg(argv[2], "ilink.py bind [seconds]")
@@ -3784,6 +3693,8 @@ def main(argv):
         return cmd_bind(secs)
     if cmd == "poll":
         return cmd_poll()
+    if cmd == "read-batch":
+        return cmd_read_batch()
     if cmd == "commit":
         return cmd_commit()
     if cmd == "health":
@@ -3842,14 +3753,8 @@ def main(argv):
     if cmd == "version-check":
         return cmd_version_check(notify="--notify" in argv)
     if cmd == "update-to":
-        if not _need(argv, 3, "ilink.py update-to <tag> [--hook-dir <dir>]"):
-            return 2
-        hook_dir = None
-        args = argv[3:]
-        for i, a in enumerate(args):
-            if a == "--hook-dir" and i + 1 < len(args):
-                hook_dir = args[i + 1]
-        return cmd_update_to(argv[2], hook_dir=hook_dir)
+        print("UPDATE_DISABLED: deploy a reviewed commit from your fork")
+        return 2
     if cmd == "subscribe":
         if not _need(argv, 3, "ilink.py subscribe <owner_id>"):
             return 2

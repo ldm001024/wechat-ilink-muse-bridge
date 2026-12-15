@@ -1,8 +1,8 @@
 # One-command deployment:
 #   1. docker compose run --rm bot python3 ilink.py qrcode   # prints QR path
-#      docker compose run --rm bot python3 ilink.py login <qrcode-id>
+#      docker compose run --rm bot python3 ilink.py login -  # supply QR_CODE on stdin
 #   2. docker compose run --rm bot python3 ilink.py bind     # 10-min owner
-#      binding window: send the bot a message to claim ownership
+#      binding window for the scanning account or the one-time code
 #   3. docker compose up -d
 # The session and downloaded media persist in ./data (the bot's login
 # credential — keep it private, never commit it).
@@ -11,13 +11,13 @@ services:
     build: .
     environment:
       ILINK_DATA_DIR: /data
-      # For --llm mode, uncomment and fill in:
-      # LLM_API_KEY: sk-...
+      # For --llm mode, inject LLM_API_KEY privately and uncomment:
+      # LLM_API_KEY: ${LLM_API_KEY:?required for LLM mode}
       # LLM_BASE_URL: https://api.openai.com/v1
       # LLM_MODEL: gpt-4o-mini
     volumes:
       - ./data:/data
     # --echo demos the loop; switch to --llm for the LLM example handler,
-    # or drop the flag to only log incoming bursts.
+    # or drop the flag to only log burst counts.
     command: ["python3", "daemon.py", "--echo"]
     restart: unless-stopped

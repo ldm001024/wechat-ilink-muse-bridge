@@ -1,7 +1,7 @@
 # wechat-ilink-muse-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/ldm001024/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/ldm001024/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
+[![Upstream release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
@@ -31,15 +31,18 @@
 把这句话发给你的 Muse：
 
 ```
-帮我用 wechat-ilink-muse-bridge 把微信接入你：https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+请按这个分支的 AGENTS.md 把微信接入 Muse，使用同一版本的客户端和 Hook：https://github.com/ldm001024/wechat-ilink-muse-bridge/tree/codex/phase1-wechat-hardening
 ```
 
-它会按仓库根目录的 [`AGENTS.md`](AGENTS.md) 自己完成部署，你只需要
-在扫码那一步拿出微信扫一下。
+用微信扫码后，在 10 分钟内用扫码账号给机器人发消息。若登录接口未返回扫码账号，部署端会显示一次性 `BIND_CODE`，请单独发送这串配对码。超时后需要手动重新绑定。
 
-登录后它还会请你在 **10 分钟内给机器人发第一条消息**完成主人绑定：
-第一个发信的账号即成为 Owner，并会收到四条欢迎消息（含一条订阅更新提醒的提问）；超时没发，
-它会再次提醒你并重开绑定窗口。
+### 此分支的安全设置
+
+- **微信渠道沿用 Muse 的工具权限**。桥接层对收发双方检查 `owner_ids`，显式空列表表示全部停用。只添加你本人控制的账号。
+- 发送图片、语音、视频或文件前，将要发送的普通文件直接放在 `$ILINK_DATA_DIR/outbox/`。不接受子目录、链接和隐藏文件。此限制仅作用于桥接附件接口。
+- 在仓库外为每个账号分配私有数据目录和 Hook 状态目录。为客户端、Hook 和 worker 设置相同的 `ILINK_DATA_DIR` 和 `ILINK_HOOK_STATE_DIR`，`ILINK_CLIENT` 指向本分支的 `ilink.py` 绝对路径。
+- `login -` 从标准输入读取 `QR_CODE` 的值。不要把二维码、配对码、`poll` 输出或令牌写进日志。`@cached` 从本地读取收件人的会话令牌。运行日志省略聊天正文，队列、引用缓存及可选模型历史仍含私人数据。
+- 重新扫码前先停旧驱动。若提示 `identity_change_use_fresh_data_and_hook_state_dirs`，旧会话无法确认是同一身份。保留旧数据，换两个空目录重新扫码和绑定。不要沿用旧白名单和队列。
 
 部署完成后还有一个日常流程值得知道：**添加新发信人**。名单外的人
 （比如你自己的另一个微信号）给机器人发消息时不会被理会，但其 ID
@@ -86,9 +89,7 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
   （文字、文件都行）：poll 保留服务端下发的引用关系，本地缓存 id→原文
   30 天/1 万条，机器人自发消息也进缓存；缓存建立之前的旧消息无法事后
   补（服务端没有按 id 取原文的接口）
-- **订阅更新提醒 + 一句话安装** — `version-check` 查上游最新 Release；
-  主人回“订阅”即开通，通知只发已订阅主人、每版本一次；回“安装更新”
-  即在后台装新版（先全部校验、再全部替换，失败回滚，状态文件不碰）
+- **订阅更新提醒** — 回复“订阅”后，`version-check --notify` 仅向仍在白名单的订阅者发送上游版本号和固定链接。
 - **存活看门狗** — hook 每轮 touch 心跳，`ilink.py watchdog` 判 30 分钟
   过期，15 分钟 cron 首报 + 恢复报、重复过期静默；桥有意停用时 touch
   维护标记即可静音
@@ -168,11 +169,9 @@ pip install -r requirements.txt
 
 # 1. 扫码登录（打印二维码图片路径，用微信扫）
 python3 ilink.py qrcode
-python3 ilink.py login <qrcode-id>     # 登录态存入 data/session.json
+python3 ilink.py login -     # 登录态存入 data/session.json
 
-# 2. 绑定主人（必需）：开启 10 分钟绑定窗口，然后给机器人发一条任意消息。
-#    第一个发信的账号即成为 Owner，机器人会连发四条欢迎消息确认绑定（含一条订阅更新提醒的提问）；
-#    超时没人发消息会输出 BIND_TIMEOUT，再次运行本命令重开窗口即可。
+# 2. 在 10 分钟内用扫码账号发消息。若显示 BIND_CODE，单独发送该码。
 python3 ilink.py bind
 
 # 3. 起长轮询（--echo 是演示 handler，收到什么回什么）
@@ -184,7 +183,7 @@ python3 daemon.py --echo
 想让回复来自大模型（OpenAI 兼容接口，OpenAI / DeepSeek / 通义 / Moonshot / 本地 Ollama 都行），换 `--llm` 模式，配置走环境变量：
 
 ```bash
-LLM_API_KEY=sk-... python3 daemon.py --llm
+python3 daemon.py --llm  # 预先通过私有环境注入 LLM_API_KEY
 # 可选：LLM_BASE_URL（默认 https://api.openai.com/v1）、LLM_MODEL（默认 gpt-4o-mini）、LLM_SYSTEM_PROMPT
 ```
 
@@ -197,29 +196,29 @@ Muse 的运行环境里通常也没有 Docker。）登录态和媒体存在 `./d
 
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # 扫码登录一次
-docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # 10 分钟内发条消息绑定主人
+docker compose run --rm bot python3 ilink.py login -
+docker compose run --rm bot python3 ilink.py bind          # 核验扫码身份或配对码
 docker compose up -d                                        # 默认 --echo 模式
 ```
 
 单条命令速查：
 
 ```bash
-python3 ilink.py bind                                   # 绑定主人（10 分钟窗口，首个发信人成为 Owner）
+python3 ilink.py bind                                   # 10 分钟内核验扫码身份或配对码
 python3 ilink.py poll                                   # 拉一轮新消息（JSON）
-python3 ilink.py send <user_id> <context_token> -       # 发回复（正文走 stdin）
+python3 ilink.py send <user_id> @cached -       # 发回复（正文走 stdin）
 python3 ilink.py proactive <user_id> -                  # 主动推送（正文走 stdin）
 python3 ilink.py typing <user_id> <start|stop>          # 显示/取消"正在输入"
-python3 ilink.py send-image <user_id> <ctx> <图片路径>   # 回复一张图片
-python3 ilink.py send-file <user_id> <ctx> <文件路径>    # 回复一个文件
-python3 ilink.py send-video <user_id> <ctx> <视频路径>   # 回复一个视频
+python3 ilink.py send-image <user_id> @cached <图片路径>   # 回复一张图片
+python3 ilink.py send-file <user_id> @cached <文件路径>    # 回复一个文件
+python3 ilink.py send-video <user_id> @cached <视频路径>   # 回复一个视频
 python3 ilink.py proactive-image <user_id> <图片路径>    # 主动推送图片
 python3 ilink.py proactive-file <user_id> <文件路径>     # 主动推送文件
 python3 ilink.py proactive-video <user_id> <视频路径>    # 主动推送视频
 python3 ilink.py version-check [--notify]              # 查上游最新 Release（--notify 只发已订阅主人）
 python3 ilink.py subscribe <owner_id>                  # 开通更新提醒
 python3 ilink.py unsubscribe <owner_id>                # 取消更新提醒
-python3 ilink.py update-to <tag> [--hook-dir <dir>]    # 装指定 Release（两阶段、失败回滚）
+python3 ilink.py read-batch                             # Hook 认领后再次校验发信人
 python3 ilink.py rollback [--hook-dir <dir>]           # 从最新 .bak-* 备份恢复
 python3 ilink.py watchdog [--max-age-mins N]           # hook 心跳看门狗（默认 30 分钟）
 python3 ilink.py stats                                 # 本地快照（不调服务端）
@@ -273,18 +272,11 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   谁说有谁就是在用逆向协议（有封号风险）。
 - **出口网络要稳**：长轮询连接会被跨国链路偶发切断，客户端需退避重连
   （本仓库已处理，日志里 `POLL_ERROR` 是常客，不影响使用）。
-- **更新：代码可自动升，契约（AGENTS.md）不行**：订阅更新提醒后，
-  有新版时机器人会在微信里发通知并附更新摘要，回“安装更新”即可在
-  后台把 ilink.py 和 hook 脚本换成新版（先全部校验、再全部替换，
-  失败回滚，状态文件一律不碰）。但 AGENTS.md 目前无法实现自动升级，
-  需要手动去改——凡是改了契约的版本，更新程序会把新版 AGENTS.md
-  下载到部署目录的 AGENTS.md.new 备查，对照改一下定义才能生效；
-  更新完的消息里也会写明这一点。只装 Release tag，不装 main 的
-  最新代码，也不认任意链接。
+- **更新需手动审查**。聊天不会触发桥接程序安装或回滚。请在 Git 中审查上游差异，保留本分支加固，部署时同步更新客户端、脚本和 `AGENTS.md`。
 - **微信内斜杠命令：不做**：微信不像 Telegram，输入 / 不会弹出
   命令菜单，斜杠命令发出去只是普通文字、没有发现入口；分身是
   LLM，自然语言已覆盖同类意图（“状态怎么样”“忘掉上面说的”
-  直接说就行）；必须精确执行的动作（订阅/取消订阅/安装更新）
+  直接说就行）；必须精确执行的动作（订阅/取消订阅）
   用精确关键词匹配实现，不走斜杠。
 
 ## 事故手记：分身有天半夜发了句 --key
