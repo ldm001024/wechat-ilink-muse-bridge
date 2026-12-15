@@ -46,7 +46,7 @@ both directions. Only regular files staged directly in `$ILINK_DATA_DIR/outbox/`
 can be sent as attachments. Use `@cached` for replies, and supply `QR_CODE`
 via stdin for `login -`. Keep credentials, poll output and local history private.
 Use the same private `ILINK_DATA_DIR` and `ILINK_HOOK_STATE_DIR` in all processes
-and point `ILINK_CLIENT` at this checkout's client. Stop the old driver before
+and point `ILINK_CLIENT` at the active client. Stop the old driver before
 re-login. If identity continuity cannot be verified, use two fresh directories,
 rescan and bind again. Keep the old state separate.
 
@@ -114,7 +114,10 @@ keeps a stranger from talking their way onto the allowlist.
   (30 days / 10k entries, including the bot's own messages). Messages
   from before the cache existed can't be recovered afterwards — the
   server offers no fetch-by-id endpoint
-- **Opt-in reminders** — `version-check --notify` sends a version and a fixed upstream link to allowlisted subscribers.
+- **Managed updates** — [set up the stable launcher](AGENTS.md#managed-hook) once.
+  The primary owner can send `检查桥接程序更新`, review the comparison and
+  send `确认更新桥接` within ten minutes or `取消更新桥接` to cancel.
+  The launcher checks the pinned fork daily and notifies a subscribed primary.
 - **Liveness watchdog** — the hook touches a heartbeat every run;
   `ilink.py watchdog` flags staleness after 30 minutes, a 15-minute
   cron reports the first sighting and the recovery, repeat staleness
@@ -342,9 +345,10 @@ The data directory defaults to `./data/` and can be overridden with the
   occasionally cut long-polling connections; the client must back off and
   reconnect (handled here — `POLL_ERROR` lines in the log are regulars and
   harmless).
-- **Manual updates** — chat replies never trigger the bridge installer.
-  Review upstream changes in Git, keep this fork's safeguards and update
-  the client, hook and deployment instructions together.
+- Managed updates apply only a reviewed, confirmed fast-forward of this
+  fork's configured branch. A failed local startup check restores the
+  previous release. Dependency and launcher upgrades require manual review.
+  Direct hooks and the standalone daemon cannot install from chat.
 - **In-chat slash commands: not implemented**: unlike Telegram, WeChat
   shows no command menu when you type `/` — a slash command is just
   plain text with no discovery entry point. The bot is an LLM, so

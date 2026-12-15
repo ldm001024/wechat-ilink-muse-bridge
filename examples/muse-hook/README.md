@@ -1,5 +1,7 @@
 # Muse hook 变体：把“长轮询”塞进 Muse 的 hook 机制里
 
+要在微信里更新本分支，请先按 [托管部署步骤](../../AGENTS.md#managed-hook) 初始化。定时入口为部署目录下的 `run-hook.sh`，它会在每轮启动时处理上一次中断的切换。worker 使用 `current/ilink.py` 和 `current/examples/muse-hook/ilink-warm-wait.sh`。收到 `BRIDGE_UPDATED` 后结束热会话。直接调用 `ilink-watch.sh` 只保留原来的上游版本提醒。
+
 为每个账号单独设置私有的 `ILINK_DATA_DIR` 和 `ILINK_HOOK_STATE_DIR`，并将 `ILINK_CLIENT` 指向同版本的 `ilink.py`。所有组件使用相同的设置。
 每次用 `mv` 认领队列并 `touch` 后，运行 `python3 "$ILINK_CLIENT" read-batch`，只把返回的 `msgs` 交给 Muse。空批次直接清理，读取失败保留现场。热启动也要重新校验，按发信人分开处理。
 回复使用 `@cached`，附件必须位于 `$ILINK_DATA_DIR/outbox/` 直属目录。不要记录令牌、配对码或消息正文。

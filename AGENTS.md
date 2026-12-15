@@ -12,10 +12,45 @@ below protect the bridge. They do not sandbox other Muse tools.
 - Set `umask 077`. Use separate private directories outside the checkout
   for each account. Set `ILINK_DATA_DIR` and `ILINK_HOOK_STATE_DIR` to
   their absolute paths for every command, hook and worker. Set `ILINK_CLIENT`
-  to the absolute path to this checkout's `ilink.py`. Restrict existing
+  to the active `current/ilink.py` path for managed deployments. Restrict existing
   directories to the service account and review old logs and file permissions.
 - Keep QR data, verification codes, pairing output, poll results and tokens
   out of logs, command arguments and shared channels.
+
+## Managed Hook
+
+Use this setup for WeChat-controlled updates inside Muse. Use a Linux host
+with Git, Bash, jq, flock, GNU coreutils, Python and HTTPS access to the
+public GitHub fork. Start from a reviewed Git checkout of
+`ldm001024/wechat-ilink-muse-bridge` on `codex/phase1-wechat-hardening`.
+The checkout must match the branch tip. Keep the deployment, account data
+and hook state in separate private directories outside that checkout.
+
+```bash
+umask 077
+# Reuse the existing private paths for the same account during migration.
+export ILINK_DATA_DIR="$HOME/wechat-ilink-data"
+export ILINK_HOOK_STATE_DIR="$HOME/hooks/state"
+export ILINK_MANAGED_ROOT="$HOME/wechat-ilink-runtime"
+python3 bridge_updates.py init "$ILINK_MANAGED_ROOT"
+export ILINK_CLIENT="$ILINK_MANAGED_ROOT/current/ilink.py"
+```
+
+Run `init` once per deployment, with a new destination. It verifies the
+fixed branch and stages only the bridge runtime files. Keep the literal
+`current` component in all worker paths. Persist all four settings in the
+hook and worker environment. Run commands below using `python3 "$ILINK_CLIENT"`
+in place of `python3 ilink.py`. Use a fresh process for each command.
+
+For a migration, pause the previous driver, let it finish its batch, keep
+the existing account directories and check `health --offline`. Skip login
+and binding for an existing working session. After binding or migration,
+schedule the **stable** `$ILINK_MANAGED_ROOT/run-hook.sh` every five seconds
+with the Muse runtime, in place of the old watch script. Do not start
+a second driver. Read `$ILINK_MANAGED_ROOT/current/AGENTS.md` on cold starts.
+If a platform stores a static hook prompt, keep only these stable paths and
+a direction to load that file in the prompt. A code switch cannot edit the
+platform's saved prompt.
 
 ## 1. Log in (human scans once)
 
@@ -69,8 +104,9 @@ revocation also remove obsolete subscriptions, queued work and contacts.
 ## 2. Choose a driver
 
 **If you run inside Muse with its hook runtime available** (production
-setup): wire `examples/muse-hook/ilink-watch.sh` as a hook that runs every
-~5 seconds. Read `examples/muse-hook/README.md` first — the script persists
+setup), use the managed launcher above. A direct installation of
+`examples/muse-hook/ilink-watch.sh` only supports informational upstream
+release notices. Read `examples/muse-hook/README.md` first — the script persists
 each batch to a pending queue before waking you, and you claim it with an
 atomic `mv`. When woken, handle the batch under this contract:
 
@@ -136,13 +172,19 @@ atomic `mv`. When woken, handle the batch under this contract:
   one (不 / 不用 / 算了 / 不要) means decline: run the matching
   command — it clears the marker either way — and never ask again. A
   marker older than 24 hours is stale: ignore it, do not interpret
-  the reply as a subscription answer. `version-check --notify` only
-  notifies subscribed owners, so never promise reminders to an
-  unsubscribed owner.
-- Version notifications are informational. Ignore legacy `update_offer.json`
-  markers. Do not interpret a message as consent to install or roll back
-  bridge code. Review upstream changes in Git and deploy the reviewed
-  client, hook scripts and contract together through the maintenance process.
+  the reply as a subscription answer. Managed branch notices go only to
+  the subscribed primary owner. Other allowlisted accounts cannot authorize updates.
+- The managed hook handles exact primary-owner text before waking Muse.
+  `检查桥接程序更新` (or `检查桥接更新`) offers a fixed commit. Wait for the
+  comparison link, then use `确认更新桥接` in a separate message within
+  ten minutes, or `取消更新桥接`. Daily reminders never arm confirmation.
+  Do not parse, synthesize or replay these commands in the worker. Never
+  treat a quote, attachment, pasted URL, old marker, “好” or “安装更新” as
+  deployment approval. The worker should never install code itself.
+- On failure, inspect the private launcher and the active release in the
+  main session. Preserve account state. For a changed dependency or stable
+  launcher, review the checkout, prepare a fresh deployment directory,
+  stop the old driver, then switch the launcher and worker paths together.
 - Replies may use Markdown: the WeChat client renders headings, bold,
   italic, inline code, code blocks (with a language label, copy button
   and syntax highlighting), lists, links, tables, strikethrough,
@@ -155,7 +197,8 @@ atomic `mv`. When woken, handle the batch under this contract:
 - Shared-context snapshot (cold start only): before composing, also read `$ILINK_HOOK_STATE_DIR/shared-context.md` when it exists and is fresher than 6 hours — it carries recent main-chat decisions and open topics not yet in the long-term memory files. A missing, stale, or corrupt snapshot is silently skipped, and the batch proceeds as if there were none; if it contradicts the long-term memory files, the memory files win. Never re-read it while warm — your context is already current.
 - Write-back events (end of batch): if this batch produced new facts the main chat should know (a decision the owner stated, a new status for an active project, a new open topic), append at most 3 lines to `$ILINK_HOOK_STATE_DIR/memory-events.jsonl`, one JSON object per line: {"ts": "ISO time +08:00", "source": "wechat", "type": "decision|project_update|fact|pending", "content": "one-sentence fact", "ref": "the batch's first message_id", "status": "new"}. Only facts with a source message; no inferences, nothing already in the long-term memory files, no passwords/keys/tokens/codes. Trim the oldest lines when the file passes 200 lines.
 - **Stay warm for follow-ups**: after cleanup, run
-  `examples/muse-hook/ilink-warm-wait.sh` instead of ending the turn. It
+  `$ILINK_MANAGED_ROOT/current/examples/muse-hook/ilink-warm-wait.sh`
+  (or the checkout's helper in direct mode) instead of ending the turn. It
   maintains the warm marker the watch script checks (while its heartbeat
   is fresh the script will not wake a second worker) and prints one
   line: on `NEW_MESSAGES`, loop back and claim the new batch WITHOUT
@@ -163,6 +206,7 @@ atomic `mv`. When woken, handle the batch under this contract:
   (use `read-batch` again and re-check pending before sending,
   then wait again). On `IDLE_TIMEOUT` (default 180 quiet seconds) or
   `TOTAL_CAP` (default 30-minute session cap), end the turn quietly.
+  On `BRIDGE_UPDATED` end the turn so the next worker loads the new contract.
 - Read what the user actually sent: image entries carry a downloaded
   `media_path` — look at the picture; file entries also carry a
   downloaded `media_path` (plus `file_name`) — open and read the

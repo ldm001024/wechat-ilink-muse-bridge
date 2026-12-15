@@ -3,6 +3,21 @@
 ## Deployment boundaries
 
 Use a reviewed commit of this fork. Upstream release reminders are informational.
+The managed Muse launcher trusts write access to the pinned fork branch.
+A confirmed release runs with the service account's privileges. Restrict
+branch writers and review the commit comparison before confirming. Git
+object checks verify content and ancestry, without authenticating a
+particular author. Protect the private deployment directory and its bare
+Git store. Keep local changes outside the generated release directories.
+
+A direct check from the primary owner yields a ten-minute offer bound to
+the login and both commit IDs. Installation requires a subsequent direct
+confirmation, the same remote tip and an allowlisted primary owner.
+Daily notices, other senders, the legacy updater and quotes cannot install.
+The stable launcher restores interrupted switches on the next invocation.
+Automatic recovery covers activation and offline startup checks. It cannot
+undo side effects from installed code or detect a later service outage.
+Review dependency or launcher changes manually and initialize a new deployment.
 Keep the client, hook and deployment instructions on the same revision.
 The bridge verifies owner binding, checks the current allowlist for inbound
 and outbound traffic, and limits attachment reads to private outbox files.

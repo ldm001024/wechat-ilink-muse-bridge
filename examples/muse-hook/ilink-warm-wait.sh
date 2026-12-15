@@ -16,6 +16,7 @@
 #   NEW_MESSAGES  a batch is waiting in the pending queue — claim it
 #                 and handle it WITHOUT re-reading context files
 #   IDLE_TIMEOUT  nobody spoke for ILINK_WARM_IDLE seconds — exit
+#   BRIDGE_UPDATED  a new release is active, let the next worker start cold
 #   TOTAL_CAP     this warm session hit ILINK_WARM_TOTAL seconds
 #                 since it started — exit (next message wakes fresh)
 #
@@ -32,6 +33,7 @@ IDLE=${ILINK_WARM_IDLE:-180}
 TOTAL=${ILINK_WARM_TOTAL:-1800}
 POLL=${ILINK_WARM_POLL:-5}
 
+original_script=$(realpath -- "$0")
 now_s=$(date +%s)
 # Continue `since` from an existing marker so the total cap spans the
 # whole warm session across successive waits; a marker left by a dead
@@ -56,6 +58,11 @@ write_marker() {
 write_marker
 
 while :; do
+  if [[ ! "$0" -ef "$original_script" ]]; then
+    rm -f "$WARM"
+    echo BRIDGE_UPDATED
+    exit 0
+  fi
   n=$(date +%s)
   if [ -s "$PENDING" ]; then
     cnt=$(jq '[.msgs[]?] | length' "$PENDING" 2>/dev/null || echo 0)

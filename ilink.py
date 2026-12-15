@@ -1623,7 +1623,14 @@ def _report_token_status():
     return 2
 
 
-def cmd_poll():
+def cmd_poll(managed=False):
+    # Only the stable Muse launcher may turn a real poll into update actions.
+    # Standalone polling, the daemon and hook previews have no install side effects.
+    managed = (managed and bool(os.environ.get("ILINK_MANAGED_ROOT"))
+               and os.environ.get("HATCH_HOOK_DRY_RUN") != "1")
+    controls = []
+    if managed:
+        import bridge_updates
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -1637,7 +1644,17 @@ def cmd_poll():
     except Exception as e:
         print(f"POLL_ERROR:{type(e).__name__}")
         return 1
-    if data.get("code") == -14:
+    if managed:
+        if not isinstance(data, dict):
+            print("POLL_ERROR:invalid_response")
+            return 1
+        errors = [data.get(k, 0) for k in ("code", "ret", "errcode")]
+        if -14 in errors:
+            return _report_token_status()
+        if any(errors):
+            print("POLL_ERROR:server_rejected")
+            return 1
+    elif data.get("code") == -14:
         return _report_token_status()
     if data.get("code", 0) == 0:
         _clear_token_stale()
@@ -1706,6 +1723,13 @@ def cmd_poll():
             contacts.setdefault(from_id, {}).update(
                 {"context_token": ctx, "updated_at": int(time.time())})
             contacts_dirty = True
+        if managed:
+            action = bridge_updates.command_for(m)
+            if action:
+                # Consume even if the primary account was revoked or another
+                # allowlisted account typed it. Never delegate an install to the LLM.
+                controls.append((m, action))
+                continue
         cache_parts = []
         cache_kinds = []
         cache_media_path = None
@@ -1796,6 +1820,12 @@ def cmd_poll():
     # Async echo check (issue #8, item 3): confirm sent messages
     # against this round's echoes; never raises, never resends.
     _check_delivery_pending(echo_ids)
+    if controls:
+        try:
+            bridge_updates.handle(sys.modules[__name__], controls)
+        except Exception as exc:
+            # Reply delivery errors must not stall unrelated inbound chat.
+            print(f"FORK_REPLY_FAILED:{type(exc).__name__}", file=sys.stderr)
     # Two-phase commit: do NOT advance the cursor or record seen ids
     # here. The caller (hook script / daemon) queues the batch durably,
     # then submits the commit block below via `ilink.py commit`. A crash
@@ -3692,7 +3722,17 @@ def main(argv):
             secs = BIND_DEFAULT_SECONDS
         return cmd_bind(secs)
     if cmd == "poll":
-        return cmd_poll()
+        return cmd_poll(managed=argv[2:] == ["--managed-hook"])
+    if cmd == "fork-notify":
+        if not os.environ.get("ILINK_MANAGED_ROOT") or os.environ.get("HATCH_HOOK_DRY_RUN") == "1":
+            return 2
+        try:
+            import bridge_updates
+            bridge_updates.daily(sys.modules[__name__])
+        except Exception as exc:
+            print(f"FORK_CHECK_FAILED:{type(exc).__name__}", file=sys.stderr)
+            return 1
+        return 0
     if cmd == "read-batch":
         return cmd_read_batch()
     if cmd == "commit":

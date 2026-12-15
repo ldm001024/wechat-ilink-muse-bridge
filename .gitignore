@@ -39,3 +39,6 @@ memory-events.jsonl
 send_audit.jsonl
 .ilink-*
 .history-*
+fork-offer.json
+fork-reply.json
+fork-notified.json

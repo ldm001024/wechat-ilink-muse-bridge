@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -46,7 +47,13 @@ trace = os.environ["TRACE_CALLS"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 CURSOR_FILE = os.path.join(HERE, "cursor")
 FAIL_ONCE_FILE = os.path.join(HERE, "fail_commit_once")
-if len(sys.argv) > 1 and sys.argv[1] == "poll":
+if len(sys.argv) > 1 and sys.argv[1] == "fork-notify":
+    with open(trace, "a") as f:
+        f.write("FORK_NOTIFY\\n")
+elif len(sys.argv) > 1 and sys.argv[1] == "poll":
+    if "--managed-hook" in sys.argv:
+        with open(trace, "a") as f:
+            f.write("MANAGED_POLL\\n")
     cur = ""
     if os.path.exists(CURSOR_FILE):
         with open(CURSOR_FILE) as f:
@@ -147,6 +154,23 @@ class HookIntegrationTest(unittest.TestCase):
             return None
         with open(p) as f:
             return json.load(f)
+
+    def test_managed_hook_daily_check_and_dry_run(self):
+        env = {"ILINK_MANAGED_ROOT": self.dir}
+        calls = self.run_hook(EMPTY, dry=True, extra_env=env)
+        self.assertNotIn("MANAGED_POLL", calls)
+        self.assertNotIn("FORK_NOTIFY", calls)
+        self.run_hook(EMPTY, extra_env=env)
+        for _ in range(50):
+            with open(self.calls) as f:
+                if "FORK_NOTIFY" in f.read():
+                    break
+            time.sleep(0.05)
+        calls = self.run_hook(EMPTY, extra_env=env)
+        self.assertEqual(calls.count("MANAGED_POLL"), 2)
+        self.assertEqual(calls.count("FORK_NOTIFY"), 1)
+        with open(os.path.join(self.bridge, "alert-state.json")) as f:
+            self.assertIn("fork_last", json.load(f))
 
     def test_batch_is_queued_before_commit(self):
         calls = self.run_hook(BATCH)

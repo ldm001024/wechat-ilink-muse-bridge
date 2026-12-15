@@ -1,5 +1,7 @@
 # The Muse hook variant: long polling inside Muse's hook mechanism
 
+For branch updates, [initialize the managed deployment](../../AGENTS.md#managed-hook) and schedule its `run-hook.sh`. Use the client and warm helper under `current/`. End the warm session on `BRIDGE_UPDATED`. Direct watch scripts keep legacy upstream notices only.
+
 Use the same private per-account `ILINK_DATA_DIR` and `ILINK_HOOK_STATE_DIR` for all processes. Point `ILINK_CLIENT` at the matching client.
 After each claim and `touch`, including warm follow-ups, use `python3 "$ILINK_CLIENT" read-batch`. Pass only the returned `msgs` to Muse, grouped by sender. Clean up an empty batch and retain the claim on error.
 Reply with `@cached` and stage attachments directly in `$ILINK_DATA_DIR/outbox/`. Keep codes, tokens and chat content out of logs.

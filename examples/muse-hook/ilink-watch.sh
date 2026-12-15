@@ -175,20 +175,31 @@ aset() {
   mv "$tmp" "$ALERT" 2>/dev/null || true
 }
 
-# 更新提醒：每小时最多跑一次 version-check --notify（后台跑，不阻塞
-# 消息处理；未订阅时它只打印 NO_SUBSCRIBERS，不发任何消息）
-vc_last=$(astate vc_last)
-case "$vc_last" in ''|*[!0-9]*) vc_last=0 ;; esac
-if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
-  aset vc_last "$NOW"
+# Managed installs track the pinned fork once per day. Never let a
+# background check inherit any driver locks or turn a preview into a send.
+poll_args=()
+poll_limit=120
+if [[ -n "${ILINK_MANAGED_ROOT:-}" ]]; then
+  notify=(fork-notify)
+  interval=86400
+  stamp=fork_last
   if [ "$DRY" != "1" ]; then
-    (python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" version-check --notify >/dev/null 2>&1 &) || true
-  else
-    silent "dry-run: would run version-check --notify"
+    poll_args=(--managed-hook)
+    poll_limit=220  # allow for one fetch, validation and a keyed reply
   fi
+else
+  # Legacy installations retain opt-in, informational upstream notices.
+  notify=(version-check --notify)
+  interval=3600
+  stamp=vc_last
+fi
+vc_last=$(astate "$stamp")
+case "$vc_last" in ''|*[!0-9]*) vc_last=0 ;; esac
+if [ "$DRY" != "1" ] && { [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge "$interval" ]; }; then
+  aset "$stamp" "$NOW"
+  (python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" "${notify[@]}" 7>&- 8>&- 9>&- >/dev/null 2>&1 &) || true
 fi
 
-# 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
 # 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
 # 注意：必须用 -cmin（inode 变更时间）而非 -mmin（内容修改时间）：
 # worker 用 mv 认领队列时 mtime 保留为消息落盘时间，若消息在 pending 里
@@ -241,11 +252,9 @@ elif ! flush_commit_pending; then
   # 旧批次交叠（补交成功后旧批次的游标才推进，届时正常拉新消息）
   silent "commit retry pending, poll skipped"
 else
-  # 长轮询一轮（服务端 hold 住最多 35s）。timeout 120 封顶：poll 本身
-  # 是纯拉取（不推进游标、不记去重），超时只是本轮无结果、下轮重拉，
-  # 但能防止病态媒体批次把队列拖住数十分钟（单实例锁会让后续轮次
-  # 安静退出，队列实际停滞）。
-  out=$(timeout 120 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll 2>/dev/null || true)
+  # 默认 120 秒封顶，托管版还要为更新检查和回复预留时间。
+  # poll 不推进游标。托管版会记录已处理的更新指令，防止重拉时重复切换。
+  out=$(timeout "$poll_limit" python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll "${poll_args[@]}" 2>/dev/null || true)
 
   if [[ "$out" == TOKEN_STALE* ]]; then
     # -14 退避窗口内：token 可能自愈，不告警、不记 poll 故障，下轮再看

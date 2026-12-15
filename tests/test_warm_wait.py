@@ -69,6 +69,23 @@ class WarmWaitTest(unittest.TestCase):
         self.assertEqual(out.strip(), "NEW_MESSAGES")
         self.assertIsNotNone(self.marker())
 
+    def test_release_switch_ends_old_warm_session(self):
+        link = os.path.join(self.state, "active")
+        os.symlink(HELPER, link)
+        env = dict(self.env, ILINK_WARM_IDLE="10")
+        with subprocess.Popen(["bash", link], env=env, stdout=subprocess.PIPE, text=True) as proc:
+            for _ in range(50):
+                if self.marker():
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(self.marker())
+            new = os.path.join(self.state, "replacement")
+            shutil.copy(HELPER, new)
+            os.replace(new, link)
+            out, _ = proc.communicate(timeout=5)
+        self.assertEqual(out.strip(), "BRIDGE_UPDATED")
+        self.assertIsNone(self.marker())
+
     def test_dead_session_marker_hits_total_cap(self):
         now = int(time.time())
         with open(os.path.join(self.state, "ilink-warm.json"), "w") as f:
