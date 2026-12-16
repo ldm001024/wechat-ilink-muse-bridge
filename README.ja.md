@@ -29,6 +29,10 @@ Tencent 公式の iLink / ClawBot プロトコル（`ilinkai.weixin.qq.com`）�
 
 - [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge)（JiahaoZhang2001）— Grok Bot 向けの改編版：`ilink.py` はそのままに driver 層だけを追加し、署名付き webhook で Grok Bot を起こして返信させる
 
+## メインチャットを WeChat に転送
+
+[同期サービス](docs/main-chat.md) は、接続中に届いた自分と Muse のメインチャットのテキストを主アカウントへ転送します。ペアリング済みの Linux Gadget サービスと同じ端末で iLink データにアクセスできる状態で、`python3 muse_sync.py check` を実行し、次に `python3 muse_sync.py run` を起動します。添付は通知のみで、過去の履歴は転送しません。
+
 ## Muse 内でのクイックデプロイ
 
 Muse に次の一文を送ってください。

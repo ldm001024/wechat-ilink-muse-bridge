@@ -2310,7 +2310,7 @@ def _validate_send_text(text):
 
 @_keyed_send_locked
 @_owner_only
-def cmd_proactive(to_user_id, text, key=None):
+def cmd_proactive(to_user_id, text, key=None, *, before_send=None):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。"""
     s = load_session()
     token = s.get("bot_token")
@@ -2354,6 +2354,10 @@ def cmd_proactive(to_user_id, text, key=None):
     if not ctx:
         print("NO_CONTEXT_TOKEN")
         return 1
+    # The main-chat mirror also pins a primary and session. Revalidate
+    # them after acquiring the ledger lock and before each network attempt.
+    if before_send is not None:
+        before_send(to_user_id, token)
     try:
         t0 = time.time()
         data = _send_raw(to_user_id, ctx, text, token, client_id=client_id)
@@ -2371,6 +2375,8 @@ def cmd_proactive(to_user_id, text, key=None):
     if retry:
         # context_token 可能过期，去掉 token 重试一次
         print("RETRY_WITHOUT_TOKEN", flush=True)
+        if before_send is not None:
+            before_send(to_user_id, token)
         try:
             t0 = time.time()
             data = _send_raw(to_user_id, None, text, token, client_id=client_id)

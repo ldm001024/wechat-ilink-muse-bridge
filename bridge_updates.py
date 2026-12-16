@@ -29,7 +29,7 @@ CONFIRM = "确认更新桥接"
 CANCEL = "取消更新桥接"
 COMMANDS = {CHECK, "检查桥接更新", CONFIRM, CANCEL}
 RUNNER = "examples/muse-hook/run-managed.sh"
-FILES = ("ilink.py", "bridge_updates.py", "daemon.py", "requirements.txt", "AGENTS.md",
+FILES = ("ilink.py", "bridge_updates.py", "muse_sync.py", "daemon.py", "requirements.txt", "AGENTS.md",
          "examples/muse-hook/ilink-watch.sh", "examples/muse-hook/ilink-warm-wait.sh", RUNNER)
 MANUAL = "部署环境需要人工检查，未切换版本。"
 RECHECK = "没有有效的更新确认请求，请先发送「检查桥接程序更新」。"
@@ -119,11 +119,15 @@ def _stage(root, target, old=None):
     return final
 
 
-def _verify_release(root, sha):
+def _verify_release(root, sha, *, previous=False):
     folder = root / "releases" / sha
     _require(SHA.fullmatch(sha) and folder.resolve() == folder)
     for name in FILES:
         path = folder / name
+        # Phase 1.1 staged only its original manifest. Allow that single
+        # omission on the outgoing release, never on a new/retried release.
+        if previous and name == "muse_sync.py" and not os.path.lexists(path):
+            continue
         _require(path.resolve() == path and path.is_file()
                  and path.read_bytes() == _blob(root, sha, name),
                  "运行文件与提交不一致。请先检查本地改动。")
@@ -229,7 +233,7 @@ def _summary(root, old, target):
     paths = {p for p in paths if p}
     labels = {"ilink.py": "微信客户端", "bridge_updates.py": "更新程序",
               "daemon.py": "示例守护进程", "AGENTS.md": "Muse 部署说明",
-              "requirements.txt": "依赖", RUNNER: "启动器"}
+              "muse_sync.py": "主聊天同步", "requirements.txt": "依赖", RUNNER: "启动器"}
     groups = sorted({labels.get(name, "Hook 脚本") for name in FILES if name.encode() in paths})
     details = "、".join(groups) or "仅文档、测试等非运行文件"
     return (f"桥接分支有更新 {old[:12]} → {target[:12]}，共 {len(paths)} 个文件。"
@@ -297,7 +301,7 @@ def _operate(client, root, owner, command, mid):
     target = offer["target"]
     _require(_candidate(root, old) == target and target != old,
              "分支已变化，本次未安装。请重新检查桥接程序更新。")
-    _verify_release(root, old)
+    _verify_release(root, old, previous=True)
     _stage(root, target, old)
     _require(not (Path(client._hook_state_dir()) / "ilink-processing.json").exists(),
              "Muse 正在处理消息，请稍后重新检查更新。")

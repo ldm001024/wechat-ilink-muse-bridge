@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/phase1-wechat-hardening]
   pull_request:
 
 jobs:
@@ -19,7 +19,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install the one test-only dependency (AES for media tests)
         run: pip install cryptography
-      - name: Byte-compile the client and daemon
-        run: python -m py_compile ilink.py daemon.py
+      - name: Byte-compile the bridge and live mirror
+        run: python -m py_compile ilink.py daemon.py bridge_updates.py muse_sync.py
       - name: Run the test suite
         run: python -m unittest discover -s tests -v
