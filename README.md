@@ -26,12 +26,6 @@
 
 - [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge)（JiahaoZhang2001）— Grok Bot 改编版：`ilink.py` 不动，只加 driver 层，用签名 webhook 唤醒 Grok Bot 回复
 
-## 主聊天实时同步到微信
-
-启用 [主聊天同步服务](docs/main-chat.md) 后，微信主账号会收到你在 Muse 手机端、网页端发出的主聊天文字，以及 Muse 的回复和以聊天消息出现的提醒。流式回复合并后发送，长文本分段，附件保留可读说明并提示回 Muse 查看。
-
-这项功能需要在已配对的 Linux Gadget 设备上单独启动 `muse_sync.py`，并能访问对应的微信登录目录。只同步连接期间的新消息，不回填历史。它不接管微信收信，也不改变 Muse 工具权限。
-
 ## 在 Muse 里快速部署
 
 把这句话发给你的 Muse：

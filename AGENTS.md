@@ -17,18 +17,6 @@ below protect the bridge. They do not sandbox other Muse tools.
 - Keep QR data, verification codes, pairing output, poll results and tokens
   out of logs, command arguments and shared channels.
 
-## Main-chat mirroring
-
-When the user requests main-chat forwarding, follow [the setup guide](docs/main-chat.md)
-from the source checkout. Run `muse_sync.py check` then `muse_sync.py run` as
-a separate long-lived service on a paired Linux Gadget host with access to
-the same private iLink account. Keep the user's original WeChat driver.
-Never launch the mirror on each hook tick, send simulated copies through
-the model or relay a message back into Muse. The mirror handles only live
-main-chat messages and delivers to the allowlisted primary owner. The
-managed updater stages the code without activating this opt-in service.
-Verify delivery in WeChat before reporting the mirror as live.
-
 ## Managed Hook
 
 Use this setup for WeChat-controlled updates inside Muse. Use a Linux host

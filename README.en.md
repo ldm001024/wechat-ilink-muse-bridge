@@ -29,10 +29,6 @@ a standalone `daemon.py`, and the Muse hook setup used in production.
 
 - [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge) (JiahaoZhang2001) — a Grok Bot adaptation: `ilink.py` untouched, only a driver layer added, waking Grok Bot with signed webhooks
 
-## Live main chat to WeChat
-
-The optional [main-chat mirror](docs/main-chat.md) forwards live user and assistant messages to the primary WeChat owner. It requires a paired Linux Muse Gadget service and a local iLink data directory. Run `python3 muse_sync.py check` and then `python3 muse_sync.py run` on that host. It sends text and attachment notices, without replaying history or polling WeChat.
-
 ## Quick deploy inside Muse
 
 Send this sentence to your Muse:

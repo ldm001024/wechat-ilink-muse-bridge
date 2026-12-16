@@ -249,17 +249,6 @@ class ManagedUpdates(unittest.TestCase):
         self.assertIn("拒绝", self.sent[-1])
         self.assertEqual(updates._active(self.root), self.old)
 
-    def test_upgrade_from_legacy_manifest_stages_sync_without_starting_it(self):
-        sync = self.root / "current/muse_sync.py"
-        sync.unlink()
-        with self.assertRaises(updates.UpdateError):
-            updates._verify_release(self.root, self.old)
-        self.offer()
-        self.poll(message(updates.CONFIRM, 2))
-        self.assertEqual(updates._active(self.root), self.new)
-        self.assertEqual(sync.read_bytes(), (self.source / "muse_sync.py").read_bytes())
-        self.assertFalse((self.data / "muse-main").exists())
-
     def test_bad_script_and_dependency_changes_block_before_switch(self):
         for i, (name, content) in enumerate([("examples/muse-hook/ilink-watch.sh", "if;"),
                                               ("requirements.txt", "extra-package"),

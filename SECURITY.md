@@ -31,18 +31,6 @@ history may contain plaintext even when operational logs omit chat text.
 Keep `poll` and pairing output private. For the hook, use `read-batch`
 after claiming a batch and `@cached` when replying.
 
-## Live main-chat forwarding
-
-Only run the optional mirror for a Muse account and a primary WeChat
-account controlled by the same person. All visible chat text can contain
-private data. The paired Linux Gadget socket is privileged. Keep it local
-and use the authorized service account. The mirror requests a subscription
-only and needs no separate SDK credential. It binds queued work to the
-original primary and bot, and verifies them at every send attempt.
-Pending message text is stored locally in `muse-main/delivery.sqlite3`.
-Successful sends clear queue bodies, while the existing iLink quote cache
-may retain message text. Use a separate state directory per account.
-
 ## Reporting a vulnerability
 
 **Do not open a public issue for a security vulnerability.**
